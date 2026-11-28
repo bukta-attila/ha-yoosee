@@ -2,7 +2,7 @@
 
 <img src="https://raw.githubusercontent.com/bukta-attila/ha-yoosee/main/images/header.png" alt="Yoosee" width="420">
 
-[![HACS Custom](https://img.shields.io/badge/HACS-CUSTOM-41BDF5?style=for-the-badge&logo=home-assistant&logoColor=white&labelColor=555555)](https://github.com/hacs/integration)
+[![HACS Default](https://img.shields.io/badge/HACS-DEFAULT-41BDF5?style=for-the-badge&logo=home-assistant&logoColor=white&labelColor=555555)](https://github.com/hacs/default)
 [![Home Assistant Custom Integration](https://img.shields.io/badge/HOME%20ASSISTANT-CUSTOM%20INTEGRATION-41BDF5?style=for-the-badge&logo=home-assistant&logoColor=white&labelColor=555555)](https://www.home-assistant.io/)
 [![Latest release](https://img.shields.io/github/v/release/bukta-attila/ha-yoosee?style=for-the-badge&logo=github&logoColor=white&label=RELEASE&labelColor=555555&color=22C55E)](https://github.com/bukta-attila/ha-yoosee/releases)
 </div>
@@ -33,11 +33,12 @@ Contributions are welcome. If anything is missing or broken, open an [issue](htt
 
 ## Install
 
-### HACS (custom repository)
+[![Open your Home Assistant instance and open this repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=bukta-attila&repository=ha-yoosee&category=integration)
 
-1. HACS, three-dot menu, Custom repositories.
-2. Add `https://github.com/bukta-attila/ha-yoosee`, category Integration.
-3. Install Yoosee, then restart Home Assistant.
+1. Settings, Marketplace, search for Yoosee.
+2. Install it, then restart Home Assistant.
+
+Before Home Assistant 2026.11, install Yoosee from HACS the same way.
 
 ### Manual
 

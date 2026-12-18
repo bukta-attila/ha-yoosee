@@ -198,4 +198,6 @@ class LiveView(HomeAssistantView):
         c = _ctrl(request.app["hass"], entry_id, int(device_id))
         if c is None:
             return web.Response(status=404)
-        return await _serve(request, c.live_stream(), "live %s" % device_id, live=True)
+        url = await c.rtsp_url()
+        gen = c.rtsp_stream(url) if url else c.live_stream()
+        return await _serve(request, gen, "live %s" % device_id, live=True)

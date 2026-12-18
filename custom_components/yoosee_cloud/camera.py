@@ -57,10 +57,6 @@ async def rtsp_jpeg(ffmpeg: str, url: str) -> bytes | None:
                                 "-allowed_media_types", "video", "-i", url])
 
 
-def go2rtc_source(url: str) -> str:
-    return f"ffmpeg:{url}#input=rtsp/udp"
-
-
 class YooseeCamera(Camera):
     _attr_supported_features = CameraEntityFeature.STREAM
     _attr_has_entity_name = True
@@ -75,7 +71,6 @@ class YooseeCamera(Camera):
         self._image: bytes | None = None
         self._image_at = 0.0
         self._image_seq = -1
-        self._image_lock = asyncio.Lock()
         self.stream_options = {CONF_RTSP_TRANSPORT: "udp"}
 
     async def stream_source(self) -> str | None:
@@ -87,7 +82,7 @@ class YooseeCamera(Camera):
             return plain
         if self.stream and self.stream.source != plain:
             self.stream.update_source(plain)
-        return go2rtc_source(url) if url else plain
+        return live_url(self.hass, self._ctrl)
 
     async def async_create_stream(self) -> Stream | None:
         token = _HA_STREAM.set(True)
@@ -97,8 +92,10 @@ class YooseeCamera(Camera):
             _HA_STREAM.reset(token)
 
     async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes | None:
-        async with self._image_lock:
-            c = self._ctrl
+        c = self._ctrl
+        async with c.rtsp_lock:
+            if c.rtsp_live:
+                return self._image
             if url := await c.rtsp_url():
                 if self._image and time.monotonic() - self._image_at < RTSP_SNAPSHOT_TTL_S:
                     return self._image

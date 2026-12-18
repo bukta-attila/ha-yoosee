@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from urllib.parse import quote
 
 from .const import DISCOVERY_PORT, DISCOVERY_TIMEOUT_S, RTSP_PORT
@@ -42,3 +43,18 @@ async def discover(want: int | None = None, timeout: float = DISCOVERY_TIMEOUT_S
 
 def rtsp_url(host: str, password: str) -> str:
     return f"rtsp://admin:{quote(password, safe='')}@{host}:{RTSP_PORT}/onvif1"
+
+
+async def rtsp_ts(ffmpeg: str, url: str) -> AsyncIterator[bytes]:
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg, "-nostdin", "-loglevel", "error", "-rtsp_transport", "udp", "-timeout", "3000000",
+        "-analyzeduration", "500000", "-probesize", "32768", "-i", url, "-c:v", "copy", "-c:a", "aac",
+        "-f", "mpegts", "pipe:1", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL)
+    try:
+        while chunk := await proc.stdout.read(65536):
+            yield chunk
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()

@@ -4,6 +4,7 @@
   "loading": "Betöltés…",
   "live_err": "Az élőkép nem érhető el",
   "no_live": "Nincs élőkép",
+  "no_codec": "A böngésző nem támogatja a videóformátumot",
   "back_live": "Vissza az élőre",
   "sound": "Hang",
   "snapshot": "Pillanatkép",

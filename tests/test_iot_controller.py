@@ -9,12 +9,14 @@ from pathlib import Path
 
 from fake_iot import IOT_DEVICE, MATERIAL, TERM_ID, TOKEN, FakeCamera, FakeServer
 from gwell import cloud, iot_media
-from synth_av import HAVE_FFMPEG, av_blob, frame, trafs
+from synth_av import FRAME_US, HAVE_FFMPEG, av_blob, frame, hevc_units, trafs
 from test_controller import _Entry, _Hass, ctl
 from yoosee_cloud.const import CONF_ACCOUNT, CONF_ACCOUNT_PASSWORD, CONF_LOGIN_REGION, CONF_P2P
 from yoosee_cloud.login import account_to_dict
 
 STREAM_HEAD = iot_media.V1_MAGIC + struct.pack("<BBHBBBBIHBBHHI", 0, 1, 0, 5, 0, 0, 1, 8000, 160, 1, 15, 1280, 0, 720)
+
+HEVC_HEAD = STREAM_HEAD[:18] + b"\5" + STREAM_HEAD[19:]
 
 
 def _ms(t):
@@ -26,6 +28,9 @@ def account(token):
 
 
 class IotControllerTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        asyncio.get_running_loop().set_debug(False)
+
     async def open(self, stream, camera=None, **kwargs):
         self.camera = FakeCamera(stream, **camera or {})
         transport, server = await asyncio.get_running_loop().create_datagram_endpoint(
@@ -89,10 +94,8 @@ class IotControllerTest(unittest.IsolatedAsyncioTestCase):
         c = await self.open(STREAM_HEAD + av_blob(6), {"records": [(_ms(start), 6000)]})
         live = c.live_stream()
         await anext(live)
-        self.camera.task.cancel()
-        self.camera.task = None
-        self.camera.stream = STREAM_HEAD + av_blob(6)
         rec, = await c.recordings(date(2026, 11, 17))
+        self.assertTrue(c.live)
         async with asyncio.timeout(30):
             data = b"".join([chunk async for chunk in c.stream(rec.descriptor, 2)])
         self.assertFalse(c.live)
@@ -105,7 +108,6 @@ class IotControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(n for _, n in trafs(data)[1]), 90)
         self.assertEqual(trafs(data)[1][0][0], 2 * 90000)
 
-        self.camera.task, self.camera.stream = None, STREAM_HEAD + av_blob(6)
         with tempfile.TemporaryDirectory() as tmp:
             c.hass.config = unittest.mock.Mock(path=lambda name: str(Path(tmp) / name))
             job = await c.export(rec.start + timedelta(seconds=1), 4)
@@ -116,12 +118,38 @@ class IotControllerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.camera.played[1], _ms(start) + 1000)
             await c.export_drop()
 
-    async def test_hevc_recording_is_unsupported(self):
+    @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg not installed")
+    async def test_hevc_snapshot_and_export(self):
+        start = datetime(2026, 11, 17, 10, 0, tzinfo=UTC)
+        stream = HEVC_HEAD + b"".join(frame(u, i * FRAME_US) for i, u in enumerate(hevc_units(3, "640x360")))
+        c = await self.open(stream, {"records": [(_ms(start), 3000)]})
+        async with asyncio.timeout(30):
+            key = await c.snapshot_keyframe()
+        self.assertEqual(c.keyframe_codec, "hevc")
+        self.assertEqual(await self.probe(key, "-f", "hevc"), ["hevc,[0][0][0][0],640,360"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            c.hass.config = unittest.mock.Mock(path=lambda name: str(Path(tmp) / name))
+            job = await c.export((await c.recordings(date(2026, 11, 17)))[0].start, 2)
+            while job.state == "running":
+                await asyncio.wait([job.task], timeout=0.1)
+            self.assertEqual(job.state, "done")
+            self.assertEqual(await self.probe(job.file.read_bytes()), ["hevc,hvc1,640,360"])
+            await c.export_drop()
+
+    async def probe(self, data, *args):
+        r = await asyncio.to_thread(
+            subprocess.run, ["ffprobe", "-v", "error", *args, "-select_streams", "v", "-show_entries",
+                             "stream=codec_name,codec_tag_string,width,height", "-of", "csv=p=0", "-"],
+            input=data, capture_output=True)
+        return r.stdout.decode().split()
+
+    async def test_unknown_codec_is_a_camera_error(self):
         head = bytearray(STREAM_HEAD)
-        head[18] = 5
+        head[18] = 3
         video = b"\0\0\0\1\x26\1" + bytes(50)
         c = await self.open(bytes(head) + b"".join(frame(video, i * 1_000_000, ()) for i in range(4)))
-        with self.assertRaisesRegex(ctl.Unsupported, "hevc"):
+        with self.assertRaisesRegex(ctl.GwellError, "codec 3 is not supported"):
             async for _ in c.stream(struct.pack("<Q", 1000)):
                 pass
         self.assertIsNone(self.account._iot)

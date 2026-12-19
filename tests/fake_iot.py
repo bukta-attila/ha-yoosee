@@ -108,12 +108,13 @@ class FakeCamera:
         self.days, self.records, self.list_error, self.play_error = days, records, list_error, play_error
         self.played = self.called = None
         self.requests = []
-        self.stream, self.wait_for_kick, self.reject, self.drop_every = stream, wait_for_kick, reject, drop_every
+        self.source, self.wait_for_kick, self.reject, self.drop_every = stream, wait_for_kick, reject, drop_every
         self.hung_up = self.task = self.addr = None
         self.sent = self.metered = 0
-        self.held = b""
 
     def ring(self, server, link, mtp_key):
+        self.stop()
+        self.task, self.stream, self.held = None, self.source, b""
         self.server, self.link, self.key = server, link, RC5(mtp_key)
         self.started = self.kicked = False
         options = {"mtu": 1400, "snd_wnd": 256, "rcv_wnd": 256, "rcv_queue_limit": 256}
@@ -203,7 +204,7 @@ class FakeCamera:
             if self.started and self.wait_for_kick and not self.kicked and self.stream[:1]:
                 head, self.stream = self.stream[:28], self.stream[28:]
                 self.data.send(struct.pack("<BBH", iot_media.TLV_AV, 0, 32) + self.key.encrypt_ecb(head))
-                self.wait_for_kick, self.held, self.stream = False, self.stream, b""
+                self.held, self.stream = self.stream, b""
             if self.kicked and self.held:
                 self.stream, self.held = self.held, b""
             if self.started and self.stream:

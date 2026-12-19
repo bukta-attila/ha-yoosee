@@ -173,6 +173,7 @@ class Controller:
         self._gop: list[bytes] = []
         self._gop_size = 0
         self.keyframe: bytes | None = None
+        self.keyframe_codec = "h264"
         self.keyframe_seq = 0
         self.ffmpeg = "ffmpeg"
         self._rtsp_failed_at: float | None = None
@@ -540,7 +541,8 @@ class Controller:
                             if key is None:
                                 self._head = mux.head
                             elif key:
-                                self.keyframe = u.data
+                                self.keyframe = b"".join(b"\0\0\0\1" + n for n in mux.params) + u.data
+                                self.keyframe_codec = u.codec
                                 if self._live_error:
                                     _LOGGER.info("camera %s: live view works again", self.name)
                                 self._live_error = None
@@ -548,7 +550,7 @@ class Controller:
                             self._emit(data, key)
                     pending.clear()
                     if mux.unsupported:
-                        raise Unsupported(f"video format {mux.unsupported} is not supported")
+                        raise Unsupported(mux.unsupported)
             finally:
                 await gen.aclose()
                 if enc:

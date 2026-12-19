@@ -13,11 +13,15 @@ DEFAULT_DURATION = TIMESCALE // 15
 AAC_SAMPLES = 1024
 MAX_GAP_US = 5_000_000
 
-NAL_SLICE = 1
-NAL_IDR = 5
 NAL_SPS = 7
 NAL_PPS = 8
 NAL_AUD = 9
+HEVC_VPS = 32
+HEVC_SPS = 33
+HEVC_PPS = 34
+HEVC_AUD = 35
+PARAMETER_SETS = {"h264": (NAL_SPS, NAL_PPS), "hevc": (HEVC_VPS, HEVC_SPS, HEVC_PPS)}
+DELIMITERS = {"h264": NAL_AUD, "hevc": HEVC_AUD}
 
 
 def split_nals(au: bytes) -> list[bytes]:
@@ -120,15 +124,46 @@ def sps_dimensions(sps: bytes) -> tuple[int, int]:
     return w, h
 
 
-def codec_string(sps: bytes) -> str:
-    return "avc1.%02X%02X%02X" % (sps[1], sps[2], sps[3])
+def hevc_sps_format(sps: bytes) -> tuple[int, int, int, int, int]:
+    b = _Bits(_unescape(sps[2:]))
+    b.u(4)
+    sub_layers = b.u(3)
+    b.u(1 + 96)
+    if sub_layers:
+        present = [(b.u(1), b.u(1)) for _ in range(8)]
+        for profile, level in present[:sub_layers]:
+            b.u(88 * profile + 8 * level)
+    b.ue()
+    chroma = b.ue()
+    if chroma == 3:
+        b.u(1)
+    w, h = b.ue(), b.ue()
+    if b.u(1):
+        left, right, top, bottom = b.ue(), b.ue(), b.ue(), b.ue()
+        w -= (left + right) * (2 if chroma in (1, 2) else 1)
+        h -= (top + bottom) * (2 if chroma == 1 else 1)
+    return w, h, chroma, b.ue(), b.ue()
+
+
+def video_dimensions(params: tuple[bytes, ...]) -> tuple[int, int]:
+    return hevc_sps_format(params[1])[:2] if len(params) == 3 else sps_dimensions(params[0])
+
+
+def _hevc_codec_string(ptl: bytes) -> str:
+    compat = int("{:032b}".format(int.from_bytes(ptl[1:5], "big"))[::-1], 2)
+    constraints = "".join(".%X" % c for c in ptl[5:11].rstrip(b"\x00"))
+    return "hvc1.%s%d.%X.%s%d%s" % (("", "A", "B", "C")[ptl[0] >> 6], ptl[0] & 0x1F, compat,
+                                    "H" if ptl[0] & 0x20 else "L", ptl[11], constraints)
 
 
 def codec_from_init(init: bytes) -> str | None:
-    i = init.find(b"avcC")
-    if i < 0 or i + 8 > len(init):
+    if (i := init.find(b"hvcC")) >= 0:
+        codec = _hevc_codec_string(init[i + 5:i + 17])
+    elif (i := init.find(b"avcC")) >= 0:
+        codec = "avc1.%02X%02X%02X" % (init[i + 5], init[i + 6], init[i + 7])
+    else:
         return None
-    return "avc1.%02X%02X%02X" % (init[i + 5], init[i + 6], init[i + 7]) + (",mp4a.40.2" if b"mp4a" in init else "")
+    return codec + (",mp4a.40.2" if b"mp4a" in init else "")
 
 
 def _box(kind: bytes, *parts: bytes) -> bytes:
@@ -145,6 +180,15 @@ _MATRIX = struct.pack(">9I", 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000)
 
 def avc_config(sps: bytes, pps: bytes) -> bytes:
     return bytes((1, sps[1], sps[2], sps[3], 0xFF, 0xE1)) + struct.pack(">H", len(sps)) + sps + b"\x01" + struct.pack(">H", len(pps)) + pps
+
+
+def hevc_config(params: tuple[bytes, ...]) -> bytes:
+    sps = _unescape(params[1])
+    _, _, chroma, luma_depth, chroma_depth = hevc_sps_format(params[1])
+    return (b"\x01" + sps[3:15]
+            + bytes((0xF0, 0, 0xFC, 0xFC | chroma, 0xF8 | luma_depth, 0xF8 | chroma_depth, 0, 0,
+                     ((sps[2] >> 1 & 7) + 1) << 3 | (sps[2] & 1) << 2 | 3, len(params)))
+            + b"".join(struct.pack(">BHH", 0x80 | n[0] >> 1 & 0x3F, 1, len(n)) + n for n in params))
 
 
 def _desc(tag: int, *parts: bytes) -> bytes:
@@ -165,13 +209,16 @@ def _trak(track: int, w: int, h: int, timescale: int, handler: bytes, name: byte
     return _box(b"trak", tkhd, mdia)
 
 
-def init_segment(sps: bytes, pps: bytes, audio: bool = False) -> bytes:
-    w, h = sps_dimensions(sps)
-    avcc = _box(b"avcC", avc_config(sps, pps))
-    avc1 = _box(b"avc1", bytes(6), struct.pack(">H", 1), bytes(16), struct.pack(">HH", w, h),
-                struct.pack(">II", 0x480000, 0x480000), bytes(4), struct.pack(">H", 1), bytes(32),
-                struct.pack(">Hh", 0x18, -1), avcc)
-    traks = [_trak(1, w, h, TIMESCALE, b"vide", b"Video\x00", _full(b"vmhd", 0, 1, bytes(8)), avc1)]
+def init_segment(params: tuple[bytes, ...], audio: bool = False) -> bytes:
+    w, h = video_dimensions(params)
+    if len(params) == 3:
+        kind, config = b"hvc1", _box(b"hvcC", hevc_config(params))
+    else:
+        kind, config = b"avc1", _box(b"avcC", avc_config(*params))
+    video = _box(kind, bytes(6), struct.pack(">H", 1), bytes(16), struct.pack(">HH", w, h),
+                 struct.pack(">II", 0x480000, 0x480000), bytes(4), struct.pack(">H", 1), bytes(32),
+                 struct.pack(">Hh", 0x18, -1), config)
+    traks = [_trak(1, w, h, TIMESCALE, b"vide", b"Video\x00", _full(b"vmhd", 0, 1, bytes(8)), video)]
     trex = [_full(b"trex", 0, 0, struct.pack(">IIIII", 1, 1, 0, 0, 0))]
     if audio:
         esds = _full(b"esds", 0, 0, _desc(3, struct.pack(">HB", 2, 0),
@@ -208,14 +255,27 @@ def fragment(seq: int, samples: list[_Sample], durations: list[int], track: int 
     return moof + _box(b"mdat", *(s.data for s in samples))
 
 
-class Timeline:
+class VideoMuxer:
 
     def __init__(self, start_s: float = 0.0) -> None:
+        self.params: tuple[bytes, ...] | None = None
+        self.unsupported: str | None = None
+        self._sets: tuple[bytes | None, ...] = (None,) * 3
         self.start = int(round(start_s * TIMESCALE))
         self._origin_us: int | None = None
         self._last_us: int | None = None
         self._shift_us = 0
         self._last_dts: int | None = None
+
+    def _split(self, unit: VideoUnit) -> tuple[tuple[bytes, ...] | None, bytes]:
+        hevc = unit.codec == "hevc"
+        nals = [(n[0] >> 1 & 0x3F if hevc else n[0] & 0x1F, n) for n in split_nals(unit.data)]
+        kinds = PARAMETER_SETS[unit.codec]
+        sets = tuple(next((n for t, n in nals if t == kind), None) for kind in kinds)
+        if hevc:
+            self._sets = sets = tuple(new or old for new, old in zip(sets, self._sets))
+        body = b"".join(struct.pack(">I", len(n)) + n for t, n in nals if t not in (*kinds, DELIMITERS[unit.codec]))
+        return sets if all(sets) else None, body
 
     def _dts(self, pts_us: int) -> int:
         if self._origin_us is None:
@@ -231,36 +291,32 @@ class Timeline:
         return dts
 
 
-class Fmp4Muxer(Timeline):
+class Fmp4Muxer(VideoMuxer):
 
     def __init__(self, start_s: float = 0.0, max_samples: int = MAX_SAMPLES_PER_FRAGMENT) -> None:
         super().__init__(start_s)
         self.max_samples = max_samples
         self.codec: str | None = None
         self.audio = False
-        self.params: tuple[bytes, bytes] | None = None
         self._pending: list[_Sample] = []
         self._audio: list[_Sample] = []
         self._seq = 0
-        self.unsupported: str | None = None
 
     def feed(self, unit: VideoUnit) -> Iterator[bytes]:
-        if unit.codec != "h264":
+        if unit.codec not in PARAMETER_SETS:
             self.unsupported = unit.codec
             return
-        nals = split_nals(unit.data)
-        sps = next((n for n in nals if n[0] & 0x1F == NAL_SPS), None)
-        pps = next((n for n in nals if n[0] & 0x1F == NAL_PPS), None)
+        params, body = self._split(unit)
         if self.params is None:
-            if not (unit.keyframe and sps and pps):
+            if not (unit.keyframe and params):
                 return
-        elif sps and pps and (sps, pps) != self.params:
+        elif params and params != self.params:
             yield from self.flush()
-        if sps and pps and (sps, pps) != self.params:
-            self.params = (sps, pps)
-            self.codec = codec_string(sps)
-            yield init_segment(sps, pps, self.audio)
-        body = b"".join(struct.pack(">I", len(n)) + n for n in nals if n[0] & 0x1F not in (NAL_SPS, NAL_PPS, NAL_AUD))
+        if params and params != self.params:
+            self.params = params
+            init = init_segment(params, self.audio)
+            self.codec = codec_from_init(init)
+            yield init
         if not body:
             return
         dts = self._dts(unit.pts)

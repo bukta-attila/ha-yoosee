@@ -20,8 +20,10 @@ SUB_FILE_SWITCHED = 10
 AUDIO_WAIT_US = 1_500_000
 
 
-class Unsupported(Exception):
-    pass
+class Unsupported(GwellError):
+
+    def __init__(self, codec: str) -> None:
+        super().__init__(f"video format {codec} is not supported")
 
 
 def stream_fmp4(media: MediaSession, descriptor: bytes, offset_s: int = 0, *, ffmpeg: str | None = None,

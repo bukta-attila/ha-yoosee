@@ -8,12 +8,26 @@ from pathlib import Path
 
 import _support
 from gwell import audio, av, fmp4
-from synth_av import HAVE_FFMPEG, av_blob
+from synth_av import FRAME_US, HAVE_FFMPEG, av_blob, hevc_units
 
 
 def units(limit=None):
     data = av_blob()
     return list(av.video_units(av.parse_stream([data[i:i + 1008] for i in range(0, len(data), 1008)])))[:limit]
+
+
+def hevc_video_units(**kwargs):
+    return [av.VideoUnit(i * FRAME_US, u, av.is_keyframe(u, "hevc"), "hevc") for i, u in enumerate(hevc_units(**kwargs))]
+
+
+def separate_sets(units):
+    out = []
+    for u in units:
+        nals = [b"\0\0\0\1" + n for n in fmp4.split_nals(u.data)]
+        sets = [n for n in nals if n[4] >> 1 in fmp4.PARAMETER_SETS["hevc"]]
+        out += [av.VideoUnit(u.pts, n, False, u.codec) for n in sets]
+        out.append(av.VideoUnit(u.pts, b"".join(n for n in nals if n not in sets), u.keyframe, u.codec))
+    return out
 
 
 def boxes(buf):
@@ -126,11 +140,40 @@ class AudioMuxTest(unittest.TestCase):
         self.assertEqual(list(m.feed_audio(0, b"x")), [])
 
 
-class UnsupportedTest(unittest.TestCase):
-    def test_hevc_reported(self):
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg not installed")
+class HevcTest(unittest.TestCase):
+    def mux(self, units):
         m = fmp4.Fmp4Muxer()
-        self.assertEqual(list(m.feed(av.VideoUnit(0, b"\x00\x00\x00\x01\x40\x01", True, "hevc"))), [])
-        self.assertEqual(m.unsupported, "hevc")
+        return [c for u in units for c in m.feed(u)] + list(m.flush())
+
+    def test_decodes_with_hvc1_and_cropped_size(self):
+        chunks = self.mux(hevc_video_units())
+        self.assertEqual(fmp4.codec_from_init(chunks[0]), "hvc1.1.6.L120.90")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "s.mp4"
+            p.write_bytes(b"".join(chunks))
+            r = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-show_entries",
+                                "stream=codec_name,codec_tag_string,width,height,nb_read_frames", "-of", "csv=p=0", str(p)],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.stdout.strip(), "hevc,hvc1,1920,1080,90")
+            dec = subprocess.run(["ffmpeg", "-v", "error", "-i", str(p), "-f", "null", "-"],
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual((dec.returncode, dec.stderr), (0, ""))
+
+    def test_parameter_sets_in_separate_units(self):
+        units = hevc_video_units()
+        self.assertEqual(self.mux(separate_sets(units)), self.mux(units))
+
+    def test_codec_string(self):
+        ptl = bytes.fromhex("a2 20000000 b00000000000 99")
+        self.assertEqual(fmp4.codec_from_init(b"hvcC\x01" + ptl), "hvc1.B2.4.H153.B0")
+
+
+class UnsupportedTest(unittest.TestCase):
+    def test_unknown_codec_reported(self):
+        m = fmp4.Fmp4Muxer()
+        self.assertEqual(list(m.feed(av.VideoUnit(0, b"\x00\x00\x00\x01\x40\x01", True, "codec 3"))), [])
+        self.assertEqual(m.unsupported, "codec 3")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
   "loading": "Loading…",
   "live_err": "Live view unavailable",
   "no_live": "No live view",
+  "no_codec": "Video format not supported by this browser",
   "back_live": "Back to live",
   "sound": "Sound",
   "snapshot": "Snapshot",

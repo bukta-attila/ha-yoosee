@@ -16,6 +16,7 @@ const nowSec = () => { const d = new Date(); return d.getHours() * 3600 + d.getM
 const esc = s => String(s).replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
 const addr = a => !a ? 'hidden' : a.endsWith('.local') ? 'mDNS' : /^127\.|^::1$/.test(a) ? 'loopback' : a.includes(':') ? 'IPv6' : /^(10|192\.168|169\.254|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(a) ? 'private' : 'public';
 const cand = x => `${x?.candidateType} ${x?.protocol} ${addr(x?.address)} ${x?.port}`;
+const hevc = () => { const MS = window.ManagedMediaSource || window.MediaSource, mime = 'video/mp4; codecs="hvc1.1.6.L153.B0"'; return !!(MS ? MS.isTypeSupported(mime) : document.createElement('video').canPlayType(mime)); };
 const icon = n => `<ha-icon icon="mdi:${n}"></ha-icon>`;
 const put = (sb, fn) => new Promise((y, n) => { sb.addEventListener('updateend', y, { once: true }); sb.addEventListener('error', n, { once: true }); fn(); });
 
@@ -34,7 +35,8 @@ ha-icon{--mdc-icon-size:22px;display:flex}
 .cams.on .cbtn ha-icon{transform:rotate(180deg)}
 .cl{position:absolute;left:0;top:calc(100% + 4px);box-sizing:border-box;width:max-content;min-width:max(100%,200px);max-width:min(360px,calc(100vw - 72px));max-height:60vh;overflow:auto;padding:6px;border-radius:14px;background:var(--sh);color:var(--fg);box-shadow:0 0 0 1px var(--ln),0 12px 32px rgba(0,0,0,.3);visibility:hidden;opacity:0;transform:translateY(-6px);transition:opacity .16s,transform .16s cubic-bezier(.2,.8,.2,1),visibility 0s .16s}
 .cams.on .cl{visibility:visible;opacity:1;transform:none;transition-delay:0s}
-.cl div{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px;box-sizing:border-box;padding:8px 10px 8px 12px;border-radius:9px;font-size:15px;overflow-wrap:anywhere;cursor:pointer;outline:0}
+.cl div{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px;box-sizing:border-box;padding:8px 10px 8px 12px;border-radius:9px;font-size:15px;overflow-wrap:anywhere;cursor:pointer;outline:0;user-select:none}
+.cl div+div{margin-top:4px}
 .cl div:hover,.cl div:focus{background:color-mix(in srgb,var(--fg) 9%,transparent)}
 .cl ha-icon{--mdc-icon-size:20px;flex:none;visibility:hidden}
 .cl [aria-selected=true]{color:var(--ac);font-weight:500}
@@ -45,6 +47,7 @@ ha-icon{--mdc-icon-size:22px;display:flex}
 .stage{position:relative;aspect-ratio:16/9;overflow:hidden;background:#000;border-radius:12px;user-select:none;-webkit-user-select:none}
 .stage:fullscreen{aspect-ratio:auto;border-radius:0}
 .stage .post,.stage .box,.stage video,.stage .box>*{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block}
+.stage .box{--video-max-height:none}
 .stage .hide{visibility:hidden}
 .ov{position:absolute;inset:0;z-index:3}
 .fd{transition:opacity .45s cubic-bezier(.2,.8,.2,1)}
@@ -325,6 +328,7 @@ class YooseePanel extends HTMLElement {
     const ent = this.c.live_camera, st = ent && this._hass.states[ent], h = this._hass;
     this.note('live start', st ? st.state : 'no entity');
     if (!st) { this.liveErr = 'no_live'; return this.render(); }
+    if (this.c.hls) return this.hlsLive(ent, st);
     if (this.busy) return;
     this.busy = true;
     let conf = null;
@@ -350,7 +354,7 @@ class YooseePanel extends HTMLElement {
       const un = await h.connection.subscribeMessage(m => {
         if (this.pc !== pc) return;
         if (m.type === 'session') { sid = m.session_id; q.splice(0).forEach(send); }
-        else if (m.type === 'answer') pc.setRemoteDescription({ type: 'answer', sdp: m.answer }).then(() => { if (this.pc === pc && pc.getTransceivers()[0].currentDirection === 'inactive') this.liveFail('no common video format', 'no_codec'); }).catch(e => this.liveFail(e));
+        else if (m.type === 'answer') pc.setRemoteDescription({ type: 'answer', sdp: m.answer }).then(() => { if (this.pc === pc && pc.getTransceivers()[0].currentDirection === 'inactive') this.hlsLive(ent, st); }).catch(e => this.liveFail(e));
         else if (m.type === 'candidate') pc.addIceCandidate(m.candidate).catch(() => { });
         else if (m.type === 'error') this.liveFail(m);
       }, { type: 'camera/webrtc/offer', entity_id: ent, offer: off.sdp });
@@ -371,11 +375,20 @@ class YooseePanel extends HTMLElement {
     if (why) this.liveFail(why);
   }
 
-  altLive(ent, st) {
+  hlsLive(ent, st) {
+    if (!hevc()) return this.liveFail('no common video format', 'no_codec');
+    this.note('no common video format, using the stream player');
+    this.stopLive();
+    this.c.hls = true;
+    this.altLive(ent, st, true);
+  }
+
+  altLive(ent, st, hls) {
+    const tag = hls ? 'ha-hls-player' : 'ha-camera-stream';
     let el;
-    if (customElements.get('ha-camera-stream')) {
-      el = document.createElement('ha-camera-stream');
-      Object.assign(el, { hass: this._hass, stateObj: st, muted: !this.un, controls: false });
+    if (hls || customElements.get(tag)) {
+      el = document.createElement(tag);
+      Object.assign(el, { hass: this._hass, stateObj: st, muted: !this.un, controls: false }, hls && { entityid: ent, autoPlay: true, playsInline: true });
     } else {
       el = document.createElement('img');
       el.src = `/api/camera_proxy_stream/${ent}?token=${st.attributes.access_token}`;
@@ -383,8 +396,27 @@ class YooseePanel extends HTMLElement {
     this.alt = el;
     this.lv.classList.add('hide');
     this.box.append(el);
-    this.liveOk = true;
+    this.liveOk = !hls;
+    if (hls) this.hlsWait(el, ent);
     this.render();
+  }
+
+  hlsWait(el, ent) {
+    if (!customElements.get(el.localName)) window.loadCardHelpers?.().then(x => x.createCardElement({ type: 'picture-entity', entity: ent })).catch(() => { });
+    const arm = n => { clearTimeout(this.lto); this.lto = setTimeout(() => this.liveFail(`no picture from the stream player in ${n} s`), n * 1000); };
+    arm(20);
+    el.addEventListener('streams', e => { if (this.alt === el && !e.detail.hasVideo && !hevc()) this.liveFail('the stream player cannot show hevc', 'no_codec'); });
+    el.addEventListener('load', () => {
+      if (this.alt !== el || this.liveOk) return;
+      const v = el.shadowRoot.querySelector('video');
+      if (!v?.videoWidth) return this.liveFail('no picture in the stream player', 'no_codec');
+      arm(10);
+      v.addEventListener('timeupdate', () => { if (this.alt === el) arm(10); });
+      this.note('stream player picture', `${v.videoWidth}x${v.videoHeight}`);
+      this.liveOk = true;
+      this.tries = 0;
+      this.render();
+    });
   }
 
   stopLive() {

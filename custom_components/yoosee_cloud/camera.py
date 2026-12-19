@@ -67,6 +67,9 @@ class YooseeCamera(Camera):
         return live_url(self.hass, self._ctrl)
 
     async def async_create_stream(self) -> Stream | None:
+        if self.stream and not self.stream.available:
+            for output in self.stream.outputs().values():
+                await self.stream.remove_provider(output)
         token = _HA_STREAM.set(True)
         try:
             return await super().async_create_stream()

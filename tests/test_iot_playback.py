@@ -34,13 +34,10 @@ class PlaybackParamTest(unittest.TestCase):
 
 
 class ListRequestTest(unittest.TestCase):
-    def test_recordings_use_version_3(self):
-        r = pb.build_list_request(pb.CMD_LIST, 1000, 2000, 1)
-        self.assertEqual(r, b"\x03" + struct.pack("<QQII", 1000, 2000, pb.PER_PAGE, 1) + bytes(17) + b"\x01")
-
-    def test_days_use_version_2(self):
-        r = pb.build_list_request(pb.CMD_DATE_LIST, 1000, 2000, 0)
-        self.assertEqual(r, b"\x02" + struct.pack("<QQII", 1000, 2000, pb.PER_PAGE, 0) + bytes(17))
+    def test_layout(self):
+        for cmd, count in ((pb.CMD_LIST, 80), (pb.CMD_DATE_LIST, 1000)):
+            r = pb.build_list_request(cmd, 1000, 2000, 1)
+            self.assertEqual(r, b"\x03" + struct.pack("<QQII", 1000, 2000, count, 1) + bytes(17) + b"\x01")
 
 
 class ListResponseTest(unittest.TestCase):
@@ -63,9 +60,9 @@ class ListResponseTest(unittest.TestCase):
 
     def test_date_list(self):
         day = 86400000
-        head = b"\x02" + struct.pack("<IIIIQ", pb.LAST_PACKAGE, 0, 1, 2, 1766102400000) + b"\x00"
-        page = pb.parse_list(head + struct.pack("<IIB", 0, 0, 0) + struct.pack("<IIB", day, 0, 0))
-        self.assertEqual([r.start_ms for r in page.records], [1766102400000, 1766102400000 + day])
+        head = b"\x03" + struct.pack("<IIIIQ", pb.LAST_PACKAGE, 0, 1, 2, 1766102400000) + b"\x00"
+        page = pb.parse_list(head + struct.pack("<QIB", 0, 0, 0) + struct.pack("<QIB", 60 * day, 0, 0))
+        self.assertEqual([r.start_ms for r in page.records], [1766102400000, 1766102400000 + 60 * day])
 
     def test_truncated_and_version(self):
         head = b"\x03" + struct.pack("<IIIIQ", 0, 0, 1, 1, 0) + b"\x00"

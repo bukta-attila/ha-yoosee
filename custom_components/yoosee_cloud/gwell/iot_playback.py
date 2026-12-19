@@ -11,15 +11,15 @@ CMD_ERROR = 0xFF
 CMD_NAMES = {CMD_STREAM_BEGIN: "file begins", CMD_LIST: "recording list", CMD_END_OF_FILE: "end of file",
              CMD_DATE_LIST: "day list", CMD_ERROR: "error"}
 
-LIST_VERSIONS = {CMD_LIST: 3, CMD_DATE_LIST: 2}
-PER_PAGE = 80
+LIST_VERSION = 3
+PER_PAGE = {CMD_LIST: 80, CMD_DATE_LIST: 1000}
 LAST_PACKAGE = 0xFFFFFFFF
 PASSTHROUGH_FLAGS = 2
 NORMAL_SPEED = 1000
 
 MSG = struct.Struct("<BBHI")
 PLAYBACK_PARAM = struct.Struct("<BQQHI9x")
-LIST_REQ = struct.Struct("<BQQII17s")
+LIST_REQ = struct.Struct("<BQQII17xB")
 LIST_HEAD = struct.Struct("<BIIIIQB")
 LIST_ITEMS = {2: struct.Struct("<IIB"), 3: struct.Struct("<QIB")}
 TYPE_LEN = 17
@@ -77,8 +77,7 @@ def build_playback_param(file_ms: int, play_ms: int) -> bytes:
 
 
 def build_list_request(cmd: int, start_ms: int, end_ms: int, page: int) -> bytes:
-    body = LIST_REQ.pack(LIST_VERSIONS[cmd], start_ms, end_ms, PER_PAGE, page, b"")
-    return body + b"\x01" if cmd == CMD_LIST else body
+    return LIST_REQ.pack(LIST_VERSION, start_ms, end_ms, PER_PAGE[cmd], page, 1)
 
 
 def parse_list(payload: bytes) -> RecordPage:

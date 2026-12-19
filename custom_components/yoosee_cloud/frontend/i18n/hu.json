@@ -27,5 +27,18 @@
   "login": "A Yoosee-fiók még nincs bejelentkezve.",
   "play_err": "Nem sikerült lejátszani a felvételt",
   "snap_err": "Nem sikerült a pillanatkép",
-  "snap_ok": "Pillanatkép mentve"
+  "snap_ok": "Pillanatkép mentve",
+  "save_clip": "Szakasz mentése",
+  "clip_start": "Kezdet",
+  "clip_end": "Vége",
+  "min": "perc",
+  "save": "Mentés",
+  "saving": "Mentés",
+  "cancel": "Megszakítás",
+  "save_phone": "Mentés a telefonra",
+  "download": "Letöltés",
+  "play_clip": "Lejátszás",
+  "delete": "Törlés",
+  "save_err": "Nem sikerült a mentés",
+  "save_busy": "Mentés folyamatban, a visszanézés szünetel"
 }

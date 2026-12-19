@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import asdict
 
 import voluptuous as vol
@@ -16,6 +17,7 @@ from .const import (CONF_ACCOUNT, CONF_ACCOUNT_PASSWORD, CONF_DEVICE_ID, CONF_DE
 from .controller import camera_subentries
 from .login import LoginFailed, LoginUnavailable, account_to_dict, load_app_keys
 
+_LOGGER = logging.getLogger(__name__)
 _PW = sel.TextSelector(sel.TextSelectorConfig(type=sel.TextSelectorType.PASSWORD))
 
 
@@ -25,7 +27,8 @@ async def _sign_in(data: dict, override: dict | None = None):
         acc, resp = await sign_in(keys, data[CONF_ACCOUNT], data[CONF_ACCOUNT_PASSWORD], data[CONF_LOGIN_REGION])
     except LoginFailed:
         return "invalid_auth", None, None
-    except LoginUnavailable:
+    except LoginUnavailable as e:
+        _LOGGER.debug("sign-in from the settings failed: %s", e)
         return "cannot_connect", None, None
     return None, account_to_dict(acc), device_names(resp)
 
@@ -58,6 +61,8 @@ def _settings_data(user_input: dict) -> dict:
     for k in (CONF_RTSP_PASSWORD, CONF_LIVE):
         if (v := user_input.get(k)) and str(v).strip():
             data[k] = v
+    _LOGGER.debug("camera settings saved: source %s, RTSP password %s, other live view entity %s",
+                  data[CONF_SOURCE], CONF_RTSP_PASSWORD in data, CONF_LIVE in data)
     return data
 
 
@@ -146,6 +151,8 @@ class YooseeOptionsFlow(OptionsFlow):
                 else:
                     self.hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_P2P: p2p})
             if not errors:
+                _LOGGER.debug("account settings saved: own app keys %s, sidebar %s", all(keys.values()),
+                              user_input[CONF_SIDEBAR])
                 return self.async_create_entry(data={**keys, CONF_SIDEBAR: user_input[CONF_SIDEBAR]})
         schema = vol.Schema({
             vol.Required(CONF_SIDEBAR, default=entry.options.get(CONF_SIDEBAR, True)): bool,

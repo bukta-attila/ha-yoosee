@@ -2,19 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import time
 from collections.abc import AsyncIterator
-from datetime import date
+from datetime import date, datetime, timedelta
+from pathlib import Path
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
-from . import local
+from . import export, local
 from .cloud_devices import DeviceListError, fetch_device_list, parse_device_password
 from .const import (
     CONF_ACCOUNT, CONF_ACCOUNT_PASSWORD, CONF_DEVICE_ID, CONF_LIVE, CONF_LOGIN_REGION, CONF_P2P, CONF_RTSP_PASSWORD,
-    CONF_SOURCE, DAYLIST_SEARCH_DAYS, DISCOVERY_TTL_S, IDLE_CALL_S, IDLE_CLIENT_S, KEYFRAME_TIMEOUT_S, LIST_TTL_PAST_S,
+    CONF_SOURCE, DAYLIST_SEARCH_DAYS, DISCOVERY_TTL_S, DOMAIN, EXPORT_TTL_S, IDLE_CALL_S, IDLE_CLIENT_S, KEYFRAME_TIMEOUT_S, LIST_TTL_PAST_S,
     LIST_TTL_TODAY_S, LIVE_AUDIO_WAIT_US, LIVE_GOP_MAX, LIVE_QUEUE, RTSP_FALLBACK_S, SOURCE_AUTO, SOURCE_CLOUD,
     SUBENTRY_CAMERA,
 )
@@ -23,10 +25,14 @@ from .gwell.audio import AacEncoder
 from .gwell.av import AudioUnit
 from .gwell.client import GwellClient, GwellError, SessionExpired
 from .gwell.flv import FlvMuxer
+from .gwell.iot import is_iot_device
+from .gwell.iot_call import IotCall
+from .gwell.iot_session import IotAuthError, IotSession
 from .gwell.playback import Unsupported, stream_fmp4, stream_live
 from .login import LoginFailed, LoginUnavailable, account_from_dict, account_login, account_to_dict, load_app_keys
 
 _LOGGER = logging.getLogger(__name__)
+LOGGED_UNITS = 20
 
 
 def camera_subentries(entry: ConfigEntry) -> dict:
@@ -42,6 +48,9 @@ class Account:
         self._addr_lock = asyncio.Lock()
         self._addrs: dict[int, str] = {}
         self._addr_at: float | None = None
+        self._iot: IotSession | None = None
+        self._iot_lock = asyncio.Lock()
+        self._iot_users = 0
         self.options = dict(entry.options)
         subentries = camera_subentries(entry)
         self.subentry_state = {sid: dict(s.data) for sid, s in subentries.items()}
@@ -56,6 +65,7 @@ class Account:
             try:
                 acc = await account_login(keys, d[CONF_ACCOUNT], d[CONF_ACCOUNT_PASSWORD], d[CONF_LOGIN_REGION])
             except LoginFailed:
+                _LOGGER.warning("Yoosee sign-in was rejected, asking for the password again")
                 self.entry.async_start_reauth(self.hass)
                 raise
             self.hass.config_entries.async_update_entry(self.entry, data={**d, CONF_P2P: account_to_dict(acc)})
@@ -74,6 +84,7 @@ class Account:
                     except DeviceListError:
                         if relogin:
                             raise
+                        _LOGGER.debug("camera list refused, signing in again")
             return self._list
 
     async def password(self, dev_id: int) -> str:
@@ -88,10 +99,40 @@ class Account:
                 except OSError as e:
                     _LOGGER.debug("discovery failed: %s", e)
                     found = {}
+                if self._addr_at is None or self._addrs.get(dev_id) != found.get(dev_id):
+                    _LOGGER.debug("local network: %d cameras answered, this one %s", len(found), dev_id in found)
                 self._addrs.pop(dev_id, None)
                 self._addrs.update(found)
                 self._addr_at = time.monotonic()
             return self._addrs.get(dev_id)
+
+    async def _iot_sign_in(self) -> IotSession:
+        session = IotSession(await self.account())
+        try:
+            await session.start()
+        except IotAuthError:
+            session = IotSession(await self.account(force=True))
+            await session.start()
+        return session
+
+    async def iot_units(self, dev_id: int) -> AsyncIterator:
+        call = None
+        self._iot_users += 1
+        try:
+            async with self._iot_lock:
+                if self._iot is None or not self._iot.alive:
+                    self._iot = await self._iot_sign_in()
+            call = IotCall(self._iot, dev_id)
+            await call.open()
+            async for unit in call.units():
+                yield unit
+        finally:
+            if call:
+                await call.close()
+            self._iot_users -= 1
+            if not self._iot_users and self._iot:
+                self._iot.close()
+                self._iot = None
 
     async def release(self, keep: Controller) -> None:
         for c in self.cameras.values():
@@ -130,10 +171,16 @@ class Controller:
         self._rtsp_failed_at: float | None = None
         self.rtsp_lock = asyncio.Lock()
         self.rtsp_live = 0
+        self._live_error: str | None = None
+        self.job: export.Export | None = None
 
     @property
     def name(self) -> str:
         return self.subentry.title or str(self.dev_id)
+
+    @property
+    def is_iot(self) -> bool:
+        return is_iot_device(self.dev_id)
 
     @property
     def live_camera(self) -> str | None:
@@ -175,6 +222,10 @@ class Controller:
         self._rtsp_failed_at = time.monotonic()
 
     @property
+    def exporting(self) -> bool:
+        return self.job is not None and self.job.state == "running"
+
+    @property
     def live(self) -> bool:
         return self._live is not None and not self._live.done()
 
@@ -182,6 +233,8 @@ class Controller:
         return any(c._active and not c._active.done() for c in self.hub.cameras.values())
 
     async def _client(self) -> GwellClient:
+        if self.is_iot:
+            raise GwellError("recordings of this camera type are not supported yet")
         self._last_use = time.monotonic()
         async with self._lock:
             if self.client and self.client.alive:
@@ -244,6 +297,7 @@ class Controller:
         c = await self._client()
         days = sorted(set(await c.day_list(dt_util.now().date(), DAYLIST_SEARCH_DAYS)))
         self._cache["days"] = (time.monotonic(), days)
+        _LOGGER.debug("recordings on %d days", len(days))
         return days
 
     async def recordings(self, day: date) -> list[gute.Recording]:
@@ -254,6 +308,7 @@ class Controller:
         c = await self._client()
         recs = sorted(await c.record_list(day), key=lambda r: r.start)
         self._cache[key] = (time.monotonic(), recs)
+        _LOGGER.debug("%d recordings on %s", len(recs), day)
         return recs
 
     async def stop_stream(self, old: asyncio.Task | None = None) -> None:
@@ -303,6 +358,61 @@ class Controller:
             if self._active is me:
                 self._active = None
                 self.state = "ready" if self.client else "idle"
+
+    async def export(self, start: datetime, seconds: int) -> export.Export:
+        await self.export_drop()
+        parts = export.pieces(await self.recordings(start.date()), start, start + timedelta(seconds=seconds))
+        if not parts:
+            raise GwellError("no recording in range")
+        job = export.Export(secrets.token_hex(8), start, sum(p[2] for p in parts),
+                            Path(self.hass.config.path(f".{DOMAIN}")) / str(self.dev_id), parts)
+        self.job = job
+        _LOGGER.debug("export %s from %s, %d s in %d parts", job.id, start, job.seconds, len(parts))
+        job.task = self.entry.async_create_background_task(self.hass, self._export(job), "yoosee export")
+        return job
+
+    async def _export(self, job: export.Export) -> None:
+        files = []
+        try:
+            await asyncio.to_thread(export.reset_dir, job.dir)
+            base = 0
+            for i, (desc, off, dur) in enumerate(job.parts):
+                files.append(job.dir / f"{job.id}.{i}.mp4")
+                gen = self.stream(desc, off)
+                try:
+                    await export.write_part(self.ffmpeg, gen, files[-1], dur,
+                                            lambda s, b=base, d=dur: setattr(job, "done", b + min(s, d)))
+                finally:
+                    await gen.aclose()
+                base += dur
+            await export.join(self.ffmpeg, files, job.file)
+            job.size = (await asyncio.to_thread(job.file.stat)).st_size
+            job.done, job.state = job.seconds, "done"
+            _LOGGER.debug("export %s done, %d bytes", job.id, job.size)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            _LOGGER.warning("camera %s: export failed: %s", self.dev_id, e)
+            job.state = "error"
+        finally:
+            for f in files + [job.file.with_suffix(".txt")]:
+                await asyncio.to_thread(f.unlink, True)
+        if job.state != "done":
+            return
+        await asyncio.sleep(EXPORT_TTL_S)
+        if self.job is job:
+            self.job = None
+        await asyncio.to_thread(job.file.unlink, True)
+
+    async def export_drop(self) -> None:
+        job, self.job = self.job, None
+        if job is None:
+            return
+        _LOGGER.debug("export %s removed while %s", job.id, job.state)
+        if job.task and not job.task.done():
+            job.task.cancel()
+            await asyncio.wait([job.task], timeout=10)
+        await asyncio.to_thread(job.file.unlink, True)
 
     async def rtsp_stream(self, url: str) -> AsyncIterator[bytes]:
         async with self.rtsp_lock:
@@ -373,6 +483,7 @@ class Controller:
         mux = FlvMuxer()
         enc = None
         pending = []
+        units = 0
         end = None
 
         def on_aac(pts: int, aac: bytes) -> None:
@@ -380,12 +491,16 @@ class Controller:
                 self._emit(data, False)
 
         try:
-            media = await self._media()
+            gen = self.hub.iot_units(self.dev_id) if self.is_iot else stream_live(await self._media())
             self.state = "streaming"
-            gen = stream_live(media)
             try:
                 async for unit in gen:
                     self._last_use = time.monotonic()
+                    units += 1
+                    if units <= LOGGED_UNITS:
+                        data = unit.frames[0] if isinstance(unit, AudioUnit) else unit.data
+                        _LOGGER.debug("%s %d: pts %d, %d bytes, %s", type(unit).__name__, units, unit.pts, len(data),
+                                      data[:32].hex())
                     if isinstance(unit, AudioUnit):
                         if enc is None and mux.head is None:
                             enc = AacEncoder(self.ffmpeg, on_aac)
@@ -402,11 +517,14 @@ class Controller:
                                 self._head = mux.head
                             elif key:
                                 self.keyframe = u.data
+                                if self._live_error:
+                                    _LOGGER.info("camera %s: live view works again", self.name)
+                                self._live_error = None
                                 self.keyframe_seq += 1
                             self._emit(data, key)
                     pending.clear()
                     if mux.unsupported:
-                        raise Unsupported(mux.unsupported)
+                        raise Unsupported(f"video format {mux.unsupported} is not supported")
             finally:
                 await gen.aclose()
                 if enc:
@@ -414,7 +532,9 @@ class Controller:
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            _LOGGER.debug("live ended: %s", e)
+            if str(e) != self._live_error:
+                _LOGGER.warning("camera %s: live view failed: %s", self.name, e)
+            self._live_error = str(e)
             end = e
         finally:
             subs, self._subs = self._subs, set()
@@ -449,6 +569,7 @@ class Controller:
         return key
 
     async def shutdown(self) -> None:
+        await self.export_drop()
         await self.stop_stream()
         await self.stop_live()
         if self._idle_task:

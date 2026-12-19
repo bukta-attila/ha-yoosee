@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import urllib.error
 import urllib.request
 
@@ -9,6 +10,8 @@ from .gwell.account import DEVICE_LIST_URL, AppKeys, build_device_list_request, 
 from .gwell.cloud import P2PAccount
 from .gwell.crypto import decrypt_gw5
 from .login import LoginUnavailable, account_login, unique_seed
+
+_LOGGER = logging.getLogger(__name__)
 
 FALLBACK_USER_ID = "0517401"
 LANGUAGE = "en"
@@ -98,8 +101,13 @@ def load_device_list(account: P2PAccount, keys: AppKeys, unique_id: str, region:
 
 async def fetch_device_list(account: P2PAccount, keys: AppKeys, account_name: str, region: str) -> dict:
     uid = phone_uuid(unique_seed(account_name))
-    response = await asyncio.to_thread(load_device_list, account, keys, uid, region)
-    devices(response)
+    try:
+        response = await asyncio.to_thread(load_device_list, account, keys, uid, region)
+        found = devices(response)
+    except DeviceListError as e:
+        _LOGGER.debug("camera list failed: %s", e)
+        raise
+    _LOGGER.debug("camera list: %d cameras", len(found))
     return response
 
 

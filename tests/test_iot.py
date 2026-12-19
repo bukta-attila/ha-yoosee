@@ -1,0 +1,240 @@
+import asyncio
+import struct
+import unittest
+import unittest.mock
+
+from fake_iot import IOT_DEVICE, MATERIAL, SESSION_ID, TERM_ID, TOKEN, FakeCamera, FakeServer
+from gwell import iot, iot_call, iot_media
+from gwell.av import AudioUnit, VideoUnit
+from gwell.cloud import P2PAccount
+from gwell.crypto import RC5
+from gwell.iot_session import IotAuthError, IotError, IotSession
+
+NOW_MS = 1700000000000
+LIST = bytes.fromhex("7f152800c80ca6b0a612178d9f95f17aa449921600000100b403bcb04c02f4141b543c610e1bce3b")
+LIST_RESP = bytes.fromhex(
+    "7f16680034f5093373b8954d636c5ef971e310d6000001007dbfe834fa0cb292dda907fb3e7ee11379c8a84940465fb0"
+    "696f953c4c62c37afcafc839edb9e19cf44fe96f23e6821879c8a84940465fb079c8a84940465fb05d84b73ae61f67e4"
+    "22fc169ac2abb533")
+DETECT = bytes.fromhex(
+    "7f014400b055f7196b1b8b73e7cca0d369400ee800000100f4d06dbe2b7c3d0a3025468cd24ed4f9fcd4f19a43f516eefcd4"
+    "f19a43f516eefcd4f19a43f516ee00000000")
+CERTIFY = bytes.fromhex(
+    "7f0ca400705dc3efa03b858e27c49425a260001534124d01275570c8d27f9280a57241cacb4b4978dd511f4c9204e9e405b2"
+    "ad829a9b5624bc8737c17e2c160c080400000068e5cf8b01000000000000000000000101f79ac8c9cacbcccdcecfd0d1d2d3"
+    "8b782f2297cb4e8fcf2799f8acc61535db60998f6b7968de6bafb373efd248b35bf5d78cbbdf688dd367e8910b74004e4c31"
+    "331b24c28e20ddf52b3f67ea3500")
+INIT = bytes.fromhex(
+    "7ea63e00899f1f125b7115e4b4a75171bd02fe4d34120e006770f5ec353e3168e17242cb08cf36b71ebff24c557d90c41ebf"
+    "f24c557d90c4010000008008")
+HEART = bytes.fromhex(
+    "7ea03000a1004943e88795ec9c3807200ef47e4534120a00e9d6e438c70835a36730b028faeb00ea9ae715acfa075c06")
+CALLING = bytes.fromhex(
+    "7ea4b100d14d8441c6d8ab3eec75ca2220ab4097080a0600915fc08263dc482bd17aa772ec3b0836a9e13184474898d7beae"
+    "4bdaad9f0b12f47eb683fe95133b6c54bcd15ba53cbdf47eb683fe95133bf47eb683fe95133bf47eb683fe95133bf47eb683"
+    "fe95133bf47eb683fe95133bf47eb683fe95133b7ef95e87d5b0afb39a6f42f9e01b36020e745908efb2e0b07b782018dc81"
+    "8102f47eb683fe95133bac8ce99f11f155e9252c474bb9a183e902")
+
+
+def fixed_rand(n):
+    return b"\x34\x12" if n == 2 else bytes(range(200, 200 + n))
+
+
+class FrameTest(unittest.TestCase):
+    def test_device_family(self):
+        self.assertFalse(iot.is_iot_device(4294967296))
+        self.assertTrue(iot.is_iot_device(4294967297))
+
+    def test_requests_match_reference_encoder(self):
+        key = RC5(MATERIAL)
+        self.assertEqual(iot.build_list(TERM_ID), LIST)
+        self.assertEqual(iot.build_detect(TERM_ID, 7, NOW_MS), DETECT)
+        self.assertEqual(iot.build_certify(TERM_ID, TOKEN, 7, NOW_MS, MATERIAL, fixed_rand), CERTIFY)
+        self.assertEqual(iot.build_init_info(SESSION_ID, key, 8, fixed_rand), INIT)
+        self.assertEqual(iot.build_heartbeat(SESSION_ID, key, 9, 1, "192.0.2.10", 40000, fixed_rand), HEART)
+
+    def test_calling_matches_reference_encoder(self):
+        wire = iot.build_calling(
+            SESSION_ID, RC5(bytes(range(32))), 7, link_id=0xABCDEF, tid=TERM_ID, device_id=IOT_DEVICE, ip="192.0.2.10",
+            port=40000, mtp_key=bytes(range(64, 72)), stream_id=0x01020304, param=iot_media.live_param(),
+            rand=lambda n: bytes(range(9, 9 + n)))
+        self.assertEqual(wire, CALLING)
+
+    def test_rc5_64_known_vector(self):
+        self.assertEqual(iot.rc5_64_encrypt(bytes(range(24)), bytes(range(16)), 24).hex(),
+                         "a46772820edbce0235abea32ae7178da")
+
+    def test_server_list(self):
+        self.assertEqual(iot.parse_list_resp(iot.decode(LIST_RESP).body), [
+            iot.Server("192.0.2.1", 0x0366, (28800, 28800, 28801, 26600, 28802)),
+            iot.Server("192.0.2.2", 0x036A, (8443, 8443, 28801, 26600, 28802))])
+
+    def test_response_without_checksum(self):
+        frame = iot.decode(bytes.fromhex("7f0d2800568fd6c0074a497e0116810a0511cce500002100f29f3773cebfd2f47c9633bb233e1d18"))
+        self.assertEqual((frame.type, frame.peer_id, frame.body), (0x0D, TERM_ID, bytes(range(16))))
+
+    def test_damaged_frames_are_rejected(self):
+        for wire in (LIST[:-1], b"", LIST[:-1] + b"\0", INIT):
+            with self.assertRaises(ValueError):
+                iot.decode(wire)
+
+
+class SessionTest(unittest.IsolatedAsyncioTestCase):
+    async def open(self, **kwargs):
+        transport, server = await asyncio.get_running_loop().create_datagram_endpoint(
+            lambda: FakeServer(**kwargs), local_addr=("127.0.0.1", 0))
+        self.addCleanup(transport.close)
+        account = P2PAccount(1, 2, 3, 4, 5, access_id=str(TERM_ID - (1 << 64)), access_token=TOKEN.hex())
+        session = IotSession(account, list_host="127.0.0.1", list_port=server.port)
+        self.addCleanup(session.close)
+        return server, session
+
+    async def sign_in(self, session):
+        with unittest.mock.patch("gwell.iot_session.os.urandom", lambda n: MATERIAL[:n]):
+            await session.start()
+
+    async def test_sign_in_and_heartbeat(self):
+        server, session = await self.open()
+        await self.sign_in(session)
+        self.assertEqual(session.devices, [iot.Device(IOT_DEVICE, True, 2, 870, bytes(16))])
+        body = await asyncio.wait_for(server.heartbeat, 2)
+        self.assertEqual(struct.unpack_from("<I", body, 20)[0], 1)
+        await asyncio.sleep(0.05)
+        self.assertEqual(session.heartbeat_interval, 35)
+        self.assertEqual(server.seen, [
+            (iot.FT_LIST, False, 0x7F), (iot.FT_DETECT, False, 0x7F), (iot.FT_CERTIFY, False, 0x7F),
+            (0x0D, True, 0x7F), (iot.FT_INIT_INFO, False, 0x7E), (0xA7, True, 0x7E), (iot.FT_HEARTBEAT, False, 0x7E)])
+
+    async def test_wrong_token_is_reported(self):
+        _, session = await self.open(token=bytes(64))
+        with self.assertRaisesRegex(IotAuthError, "code 4"):
+            await self.sign_in(session)
+
+    async def test_takeover_closes_the_session(self):
+        _, session = await self.open(kick=True)
+        await self.sign_in(session)
+        with self.assertRaisesRegex(IotError, "another sign-in"):
+            await asyncio.wait_for(asyncio.shield(session.closed), 2)
+
+
+KEY_PICTURE = b"\0\0\0\1\x67abc\0\0\0\1\x68de\0\0\0\1\x65" + bytes(range(256)) * 60
+PICTURE = b"\0\0\0\1\x41" + bytes(700)
+SOUND = (b"\x3c" + bytes(31), b"\x3c" + bytes(range(31)))
+
+
+def v1_stream():
+    head = iot_media.V1_MAGIC + struct.pack("<BBHBBBBIHBBHHI", 0, 1, 0, 5, 0, 0, 1, 8000, 160, 1, 15, 1920, 0, 1080)
+
+    def frame(video, pts, sounds=()):
+        return (iot_media.V1_MAGIC + struct.pack("<BBHIQQ", 0, 0, len(sounds), len(video), pts, pts)
+                + b"".join(struct.pack("<H", len(x)) for x in sounds) + b"".join(sounds) + video)
+    return head + frame(KEY_PICTURE, 1000, SOUND) + b"junk" + frame(PICTURE, 67000)
+
+
+def v2_stream():
+    def rtc(kind, payload):
+        return struct.pack("<HHI", kind, 0, len(payload)) + payload
+
+    def data(flags, count, pts, payload, source=1):
+        return rtc(0x80, struct.pack("<BBBBIQ", flags, 0, source, count, 0, pts) + payload)
+
+    def part(kind, offset, payload):
+        return rtc(kind, struct.pack("<III", 9, offset, 0) + payload)
+    formats = (struct.pack("<BBBBHHfBB6x", 0, 1, 1, 0, 1920, 1080, 15.0, 1, 0)
+               + struct.pack("<BBBBIHBBBB6x", 0, 2, 1, 0, 8000, 160, 1, 16, 5, 0))
+    key = data(6, 0, 1000, KEY_PICTURE)
+    sound = b"".join(struct.pack("<HIH", len(x), i * 20000, 0) + x for i, x in enumerate(SOUND))
+    return (rtc(0x81, b"\0\x02" + formats) + part(0xF0, len(key), key[:4000]) + data(1, 2, 1000, sound)
+            + part(0xF1, 4000, key[4000:8000]) + b"??" + part(0xF2, 8000, key[8000:])
+            + data(2, 0, 2000, PICTURE, source=2) + data(2, 0, 67000, PICTURE))
+
+
+class MediaTest(unittest.TestCase):
+    def test_both_stream_versions_in_any_chunking(self):
+        for version, stream in ((1, v1_stream()), (2, v2_stream())):
+            for size in (1, 7, 1300, len(stream)):
+                parser = iot_media.MediaParser()
+                items = [x for i in range(0, len(stream), size) for x in parser.feed(stream[i:i + size])]
+                self.assertEqual(parser.version, version)
+                self.assertEqual((items[0].video, items[0].audio), ("h264", "amr"))
+                self.assertIn("1920x1080 15 fps", items[0].detail)
+                self.assertEqual([x for x in items if isinstance(x, VideoUnit)], [
+                    VideoUnit(1000, KEY_PICTURE, True, "h264"), VideoUnit(67000, PICTURE, False, "h264")])
+                self.assertEqual([f for x in items if isinstance(x, AudioUnit) for f in x.frames], list(SOUND))
+
+    def test_damaged_stream_does_not_raise(self):
+        for stream in (v1_stream(), v2_stream()):
+            for i in range(4, 200):
+                broken = bytearray(stream)
+                broken[i] ^= 0xFF
+                iot_media.MediaParser().feed(bytes(broken))
+
+    def test_route_list_keeps_both_udp_port_orders(self):
+        entry = bytes(8) + struct.pack("<HH", 0, 0x1234) + bytes((192, 0, 2, 1))
+        tcp = bytes(8) + struct.pack("<HH", 4, 443) + bytes((192, 0, 2, 2))
+        body = bytearray(struct.pack("<HHI", 2, 0, 7) + bytes(0x58) + b"\x02\0" + entry + tcp)
+        body[0x42:0x44], body[0x4C:0x50] = struct.pack("<H", 5000), bytes((192, 0, 2, 9))
+        self.assertEqual(iot.parse_call_routes(bytes(body)), iot.CallRoutes(
+            7, ("192.0.2.9", 5000), (("192.0.2.1", 0x3412), ("192.0.2.1", 0x1234), ("192.0.2.2", 443)), 2, 1, 1))
+
+
+class CallTest(SessionTest):
+    test_sign_in_and_heartbeat = test_wrong_token_is_reported = test_takeover_closes_the_session = None
+
+    async def watch(self, camera, count=3, **kwargs):
+        server, session = await self.open(camera=camera, **kwargs)
+        self.addCleanup(camera.stop)
+        await self.sign_in(session)
+        call = iot_call.IotCall(session, IOT_DEVICE)
+        items = []
+        try:
+            async with asyncio.timeout(10):
+                await call.open()
+                units = call.units()
+                while len(items) < count:
+                    items.append(await anext(units))
+        finally:
+            await call.close()
+        await asyncio.sleep(0.05)
+        self.assertEqual(camera.hung_up, (0, call.link_id, iot.HANGUP_CODE))
+        self.assertEqual(session.calls, {})
+        return items
+
+    def check_items(self, items):
+        self.assertEqual([x.data for x in items if isinstance(x, VideoUnit)], [KEY_PICTURE, PICTURE])
+        self.assertEqual([f for x in items if isinstance(x, AudioUnit) for f in x.frames], list(SOUND))
+
+    async def test_live_over_lossy_relay(self):
+        camera = FakeCamera(v1_stream(), drop_every=5)
+        self.check_items(await self.watch(camera))
+        self.assertTrue(camera.metered)
+
+    async def test_second_stream_version(self):
+        self.check_items(await self.watch(FakeCamera(v2_stream()), count=4))
+
+    async def test_camera_that_needs_the_extra_start_frame(self):
+        with unittest.mock.patch.object(iot_call, "KICK_AFTER_S", 0.5):
+            self.check_items(await self.watch(FakeCamera(v1_stream(), wait_for_kick=True)))
+
+    async def test_routes_sent_without_the_session(self):
+        self.check_items(await self.watch(FakeCamera(v1_stream()), foreign=True))
+
+    async def test_unreadable_stream_ends_with_a_reason(self):
+        noise = FakeCamera(iot_media.V1_MAGIC + b"\xee" * 3_000_000)
+        with (unittest.mock.patch.object(iot_call, "IDLE_TIMEOUT_S", 1.5),
+              self.assertLogs("gwell.iot_call", "DEBUG") as logs,
+              self.assertRaisesRegex(IotError, "sent no picture")):
+            await self.watch(noise)
+        self.assertIn("call ended while waiting for the picture", logs.output[-1])
+
+    async def test_refusal_is_reported(self):
+        with self.assertRaisesRegex(IotError, "reason 7"):
+            await self.watch(FakeCamera(b"", reject=True))
+
+    async def test_offline_camera_is_reported(self):
+        with self.assertRaisesRegex(IotError, "offline"):
+            await self.watch(FakeCamera(b""), error=8000)
+
+
+if __name__ == "__main__":
+    unittest.main()

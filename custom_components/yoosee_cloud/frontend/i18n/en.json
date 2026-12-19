@@ -27,5 +27,18 @@
   "login": "The Yoosee account is not signed in yet.",
   "play_err": "Could not play the recording",
   "snap_err": "Snapshot failed",
-  "snap_ok": "Snapshot saved"
+  "snap_ok": "Snapshot saved",
+  "save_clip": "Save clip",
+  "clip_start": "Start",
+  "clip_end": "End",
+  "min": "min",
+  "save": "Save",
+  "saving": "Saving",
+  "cancel": "Cancel",
+  "save_phone": "Save to phone",
+  "download": "Download",
+  "play_clip": "Play",
+  "delete": "Delete",
+  "save_err": "Could not save the clip",
+  "save_busy": "Saving a clip, playback is paused"
 }

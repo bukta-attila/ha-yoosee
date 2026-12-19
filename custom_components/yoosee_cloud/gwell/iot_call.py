@@ -7,7 +7,7 @@ import struct
 import time
 from collections.abc import AsyncIterator
 
-from . import iot, iot_media, kcp
+from . import iot, iot_media, iot_playback, kcp
 from .av import AudioUnit, VideoUnit
 from .crypto import RC5
 from .iot_session import IotError, IotSession
@@ -42,14 +42,16 @@ CALL_ERRORS = {
 
 class IotCall:
 
-    def __init__(self, session: IotSession, device_id: int) -> None:
+    def __init__(self, session: IotSession, device_id: int, playback: bytes | None = None) -> None:
         self._session = session
         self.device_id = device_id
         self.link_id = int.from_bytes(os.urandom(3), "little") or 1
         self._stream_id = int.from_bytes(os.urandom(4), "little") or 1
         self._mtp_key = os.urandom(8)
         self._key = RC5(self._mtp_key)
-        self._param = iot_media.live_param()
+        self._conn_type = iot.CALL_PLAYBACK if playback else iot.CALL_LIVE
+        self._param = playback or iot_media.live_param()
+        self._purpose = "playback" if playback else "live view"
         options = {"mtu": KCP_MTU, "snd_wnd": KCP_WINDOW, "rcv_wnd": KCP_WINDOW, "rcv_queue_limit": KCP_WINDOW}
         self._data = kcp.KCP(self.link_id, self._out, **options)
         self._control = kcp.KCP(self.link_id | 0x80000000, self._out, **options)
@@ -74,11 +76,12 @@ class IotCall:
     async def open(self) -> None:
         self._session.calls[self.link_id] = self
         device = next((d for d in self._session.devices if d.device_id == self.device_id), None)
+        _LOGGER.debug("calling for %s, type %d, param %s", self._purpose, self._conn_type, self._param.hex())
         _LOGGER.debug("calling: %s", f"online {device.online}, status {device.status}, same server "
                       f"{device.srv_id == self._session.srv_id}" if device else "camera is not in the server's list")
         request = asyncio.create_task(self._session.call(
             link_id=self.link_id, device_id=self.device_id, mtp_key=self._mtp_key, stream_id=self._stream_id,
-            param=self._param))
+            conn_type=self._conn_type, param=self._param))
         try:
             await asyncio.wait([request, self._failed], return_when=asyncio.FIRST_COMPLETED)
             self._check()
@@ -98,19 +101,20 @@ class IotCall:
         self._tasks = [asyncio.create_task(self._meter_loop()), asyncio.create_task(self._kcp_loop())]
         path = await self._wait(self._path, PATH_TIMEOUT_S, "no route to the camera answered")
         _LOGGER.debug("connected over %s in round %d", self._label(*path), self._round)
-        self._step = "requesting live view"
+        self._step = f"requesting {self._purpose}"
         async with asyncio.timeout(ACCEPT_TIMEOUT_S) as limit:
             try:
                 while not self._accepted.done():
-                    self._control.send(iot_media.build_control(self._stream_id, iot_media.CMD_INIT, self._param))
+                    self._control.send(iot_media.build_control(self._stream_id, iot_media.CMD_INIT, self._conn_type,
+                                                               self._param))
                     await asyncio.wait([self._accepted, self._failed], timeout=ACCEPT_RESEND_S,
                                        return_when=asyncio.FIRST_COMPLETED)
                     self._check()
             except asyncio.CancelledError:
                 if limit.expired():
-                    raise IotError("camera did not answer the live view request") from None
+                    raise IotError(f"camera did not answer the {self._purpose} request") from None
                 raise
-        self._data.send(iot_media.build_control(self._stream_id, iot_media.CMD_START, self._param))
+        self._data.send(iot_media.build_control(self._stream_id, iot_media.CMD_START, self._conn_type, self._param))
         self._step = "waiting for the picture"
 
     async def units(self) -> AsyncIterator[VideoUnit | AudioUnit]:
@@ -138,11 +142,22 @@ class IotCall:
                 if isinstance(item, iot_media.StreamFormat):
                     audio = item.audio
                     _LOGGER.debug("stream v%d: video %s, audio %s, %s", parser.version, item.video, audio, item.detail)
+                elif isinstance(item, iot_playback.Message):
+                    _LOGGER.debug("stream message %d %s, %s", item.cmd, iot_playback.CMD_NAMES.get(item.cmd, ""),
+                                  item.payload.hex())
+                    if item.cmd == iot_playback.CMD_END_OF_FILE and self._conn_type == iot.CALL_PLAYBACK:
+                        code = int.from_bytes(item.payload[8:12], "little")
+                        _LOGGER.debug("playback ended while %s, code %d, %d bytes", self._step, code, self._received)
+                        if code:
+                            raise IotError(f"camera could not play the recording (code {code})")
+                        return
                 elif not isinstance(item, AudioUnit) or audio == "amr":
                     if isinstance(item, VideoUnit):
                         last = time.monotonic()
                         self._step = "streaming"
+                    paused = time.monotonic()
                     yield item
+                    last += time.monotonic() - paused
 
     async def close(self) -> None:
         _LOGGER.debug("call ended while %s: %d packets, control acked %d, camera start %s, %d bytes, stream v%d, %d skipped",
@@ -269,6 +284,6 @@ class IotCall:
                 elif command == iot_media.CMD_ACCEPT and not self._accepted.done():
                     self._accepted.set_result(None)
                 elif command == iot_media.CMD_REJECT:
-                    self.fail(IotError(f"camera refused the live view (reason {reason})"))
+                    self.fail(IotError(f"camera refused the {self._purpose} (reason {reason})"))
                 elif command == iot_media.CMD_CLOSE:
-                    self.fail(IotError("camera closed the live view"))
+                    self.fail(IotError(f"camera closed the {self._purpose}"))

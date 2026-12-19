@@ -23,8 +23,8 @@ Unofficial Home Assistant integration for Yoosee / Gwell cameras. Not affiliated
 | | 8-digit ID | 10-digit ID |
 |---|---|---|
 | Live view | yes | experimental |
-| Playback | yes | not yet |
-| Save as MP4 | yes | not yet |
+| Playback | yes | experimental |
+| Save as MP4 | yes | experimental |
 
 Planned: PTZ, two-way audio, motion alerts.
 

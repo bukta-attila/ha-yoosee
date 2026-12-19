@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from .av import MAGIC as V1_MAGIC
 from .av import AudioUnit, VideoUnit, is_keyframe
 from .crypto import RC5
+from .iot_playback import MSG, Message, parse_msg
 
 MTP_MAGIC = b"\xc0"
 MTP_CONTROL = 0x80
@@ -19,6 +20,7 @@ METER_HAS_STREAM = 8
 ROUTE_RELAY = 0
 ROUTE_LAN = 4
 
+TLV_USER = 2
 TLV_CONTROL = 3
 TLV_AV = 4
 CMD_INIT = 1
@@ -82,9 +84,9 @@ def meter_ack(request: bytes) -> bytes:
                       0)[:size].ljust(size, b"\0")
 
 
-def build_control(stream_id: int, command: int, param: bytes) -> bytes:
+def build_control(stream_id: int, command: int, conn_type: int, param: bytes) -> bytes:
     return struct.pack("<BBH", TLV_CONTROL, 2 if command == CMD_INIT else 0, 4 + CONTROL.size) + CONTROL.pack(
-        stream_id, command, 0, 1, 1, param, 0, CONTROL_FLAGS, 0)
+        stream_id, command, 0, conn_type, 1, param, 0, CONTROL_FLAGS, 0)
 
 
 def build_kick(key: RC5) -> bytes:
@@ -108,7 +110,7 @@ class RecordReader:
                 break
             body = bytes(self._buf[4:size])
             del self._buf[:size]
-            out.append((kind, self._key.decrypt_ecb(body) if kind == TLV_AV else body))
+            out.append((kind, self._key.decrypt_ecb(body) if kind in (TLV_USER, TLV_AV) else body))
         return out
 
 
@@ -136,7 +138,7 @@ class MediaParser:
     def version(self) -> int:
         return self._version
 
-    def feed(self, data: bytes) -> list[VideoUnit | AudioUnit | StreamFormat]:
+    def feed(self, data: bytes) -> list[VideoUnit | AudioUnit | StreamFormat | Message]:
         self._buf += data
         if not self._version and len(self._buf) >= 4:
             self._version = 1 if self._buf[:4] == V1_MAGIC else 2
@@ -162,6 +164,10 @@ class MediaParser:
     def _picture(self, pts: int, data: bytes) -> VideoUnit:
         return VideoUnit(pts, data, is_keyframe(data, self._video), self._video)
 
+    def _message(self, data: bytes, out: list) -> None:
+        if len(data) >= MSG.size:
+            out.append(parse_msg(data))
+
     def _v1(self, p: int, out: list) -> int | None:
         b, left = self._buf, len(self._buf) - p
         kind = b[p + 5]
@@ -177,7 +183,11 @@ class MediaParser:
                 out.append(self._format(video, b[p + 8], f"{width}x{height} {fps} fps, audio {rate} Hz {samples}"))
             return head
         if kind in (2, 3, 4):
-            return head + count if left >= head + count else None
+            if left < head + count:
+                return None
+            if kind != 4:
+                self._message(bytes(b[p + head:p + head + count]), out)
+            return head + count
         size, pts, audio_pts = struct.unpack_from("<IQQ", b, p + 8)
         if size > MAX_FRAME:
             return 0
@@ -212,6 +222,8 @@ class MediaParser:
             self._fragment(kind, b, out)
         elif kind == 0x81:
             self._v2_format(b, out)
+        elif kind == 0x82:
+            self._message(b[8:], out)
         elif kind == 0x80 and len(b) >= 24 and b[10] <= 1:
             pts = struct.unpack_from("<Q", b, 16)[0]
             if b[8] & 1:

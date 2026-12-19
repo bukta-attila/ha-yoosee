@@ -3,8 +3,8 @@ import struct
 import unittest
 import unittest.mock
 
-from fake_iot import IOT_DEVICE, MATERIAL, SESSION_ID, TERM_ID, TOKEN, FakeCamera, FakeServer
-from gwell import iot, iot_call, iot_media
+from fake_iot import IOT_DEVICE, MATERIAL, SESSION_ID, TERM_ID, TOKEN, FakeCamera, FakeServer, stream_message
+from gwell import iot, iot_call, iot_media, iot_playback
 from gwell.av import AudioUnit, VideoUnit
 from gwell.cloud import P2PAccount
 from gwell.crypto import RC5
@@ -56,9 +56,19 @@ class FrameTest(unittest.TestCase):
     def test_calling_matches_reference_encoder(self):
         wire = iot.build_calling(
             SESSION_ID, RC5(bytes(range(32))), 7, link_id=0xABCDEF, tid=TERM_ID, device_id=IOT_DEVICE, ip="192.0.2.10",
-            port=40000, mtp_key=bytes(range(64, 72)), stream_id=0x01020304, param=iot_media.live_param(),
+            port=40000, mtp_key=bytes(range(64, 72)), stream_id=0x01020304, conn_type=iot.CALL_LIVE,
+            param=iot_media.live_param(),
             rand=lambda n: bytes(range(9, 9 + n)))
         self.assertEqual(wire, CALLING)
+
+    def test_playback_calling_differs_only_in_the_stream_block(self):
+        key, param = RC5(bytes(range(32))), iot_playback.build_playback_param(1766140200123, 1766140205123)
+        bodies = [iot.decode(iot.build_calling(
+            SESSION_ID, key, 7, link_id=1, tid=TERM_ID, device_id=IOT_DEVICE, ip="192.0.2.10", port=40000, mtp_key=bytes(8),
+            stream_id=5, conn_type=conn, param=p), key).body
+            for conn, p in ((iot.CALL_LIVE, iot_media.live_param()), (iot.CALL_PLAYBACK, param))]
+        self.assertEqual(bodies[0][:0x70], bodies[1][:0x70])
+        self.assertEqual(bodies[1][0x70:], struct.pack("<II", 2, 1) + param + b"\x40")
 
     def test_rc5_64_known_vector(self):
         self.assertEqual(iot.rc5_64_encrypt(bytes(range(24)), bytes(range(16)), 24).hex(),
@@ -149,7 +159,37 @@ def v2_stream():
             + data(2, 0, 2000, PICTURE, source=2) + data(2, 0, 67000, PICTURE))
 
 
+class ControlTest(unittest.TestCase):
+    def test_live_records_are_those_proven_on_cameras(self):
+        tail = ("040302010%d000000000000000100000001000000" "02" + "00" * 22 + "db36" + "00" * 13 + "0000" "0100" "0000" + "00" * 8)
+        for command, head in ((iot_media.CMD_INIT, "03024c00"), (iot_media.CMD_START, "03004c00")):
+            self.assertEqual(iot_media.build_control(0x01020304, command, iot.CALL_LIVE, iot_media.live_param()).hex(),
+                             head + tail % command)
+
+    def test_playback_records(self):
+        param = iot_playback.build_playback_param(1000, 6000)
+        record = iot_media.build_control(5, iot_media.CMD_INIT, iot.CALL_PLAYBACK, param)
+        self.assertEqual(struct.unpack_from("<5I", record, 4), (5, 1, 0, 2, 1))
+        self.assertEqual(record[24:56], param)
+
+    def test_user_records_are_decrypted(self):
+        key = RC5(bytes(8))
+        record = struct.pack("<BBH", iot_media.TLV_USER, 0, 20) + key.encrypt_ecb(bytes(range(16)))
+        self.assertEqual(iot_media.RecordReader(key).feed(record), [(iot_media.TLV_USER, bytes(range(16)))])
+
+
 class MediaTest(unittest.TestCase):
+    def test_messages_in_the_stream(self):
+        over = iot_playback.Message(iot_playback.CMD_END_OF_FILE, 0, bytes(range(16)))
+        user = struct.pack("<BBHI", 0, 17, 0, 0) + over.payload
+        v1 = v1_stream() + stream_message(over.cmd, over.payload) + iot_media.V1_MAGIC + struct.pack("<BBH", 0, 2, 24) + user
+        v2 = v2_stream() + struct.pack("<HHI", 0x82, 0, 24) + user
+        for stream, count in ((v1, 2), (v2, 1)):
+            parser = iot_media.MediaParser()
+            items = [x for i in range(0, len(stream), 5) for x in parser.feed(stream[i:i + 5])]
+            self.assertEqual(items[-count:], [over] * count)
+            self.assertEqual(len([x for x in items if isinstance(x, VideoUnit)]), 2)
+
     def test_both_stream_versions_in_any_chunking(self):
         for version, stream in ((1, v1_stream()), (2, v2_stream())):
             for size in (1, 7, 1300, len(stream)):
@@ -234,6 +274,77 @@ class CallTest(SessionTest):
     async def test_offline_camera_is_reported(self):
         with self.assertRaisesRegex(IotError, "offline"):
             await self.watch(FakeCamera(b""), error=8000)
+
+    async def query(self, camera, cmd=iot_playback.CMD_LIST):
+        server, session = await self.open(camera=camera)
+        await self.sign_in(session)
+        try:
+            return server, await session.records(IOT_DEVICE, cmd, 1000, 900_000_000)
+        finally:
+            await asyncio.sleep(0.05)
+            self.assertEqual(session._queries, {})
+
+    async def test_recording_list_in_packages_and_pages(self):
+        records = [(1000 + i * 60_000, 59_000) for i in range(200)]
+        camera = FakeCamera(b"", records=records)
+        server, found = await self.query(camera)
+        self.assertEqual(found, [iot_playback.Record(*r, "alarm") for r in records])
+        self.assertEqual([r[3] for r in camera.requests], [0, 1, 2])
+        self.assertEqual(server.receipts, [500, 501, 500, 501, 500, 501])
+
+    async def test_empty_recording_list(self):
+        self.assertEqual((await self.query(FakeCamera(b"")))[1], [])
+
+    async def test_list_error_is_reported(self):
+        with self.assertRaisesRegex(IotError, "day list \\(code 20142\\)"):
+            await self.query(FakeCamera(b"", list_error=20142), iot_playback.CMD_DATE_LIST)
+
+    async def test_silent_camera_is_reported(self):
+        camera = FakeCamera(b"")
+        camera.answer = lambda message: []
+        with (unittest.mock.patch("gwell.iot_session.QUERY_TIMEOUT_S", 0.1),
+              self.assertRaisesRegex(IotError, "did not send the recording list")):
+            await self.query(camera)
+
+    async def play(self, camera):
+        server, session = await self.open(camera=camera)
+        self.addCleanup(camera.stop)
+        await self.sign_in(session)
+        call = iot_call.IotCall(session, IOT_DEVICE, iot_playback.build_playback_param(1000, 6000))
+        try:
+            async with asyncio.timeout(10):
+                await call.open()
+                return [x async for x in call.units()]
+        finally:
+            await call.close()
+
+    async def test_playback_stops_at_the_end_of_the_file(self):
+        camera = FakeCamera(v1_stream())
+        with self.assertLogs("gwell.iot_call", "DEBUG") as logs:
+            self.check_items(await self.play(camera))
+        self.assertEqual(camera.played, (1000, 6000))
+        self.assertTrue(any("file begins" in x for x in logs.output))
+        self.assertTrue(any("playback ended while streaming, code 0" in x for x in logs.output))
+
+    async def test_unplayable_recording_is_reported(self):
+        with self.assertRaisesRegex(IotError, "could not play the recording \\(code 20137\\)"):
+            await self.play(FakeCamera(b"", play_error=20137))
+
+    async def test_slow_consumer_is_not_a_silent_camera(self):
+        server, session = await self.open(camera=(camera := FakeCamera(v1_stream())))
+        self.addCleanup(camera.stop)
+        await self.sign_in(session)
+        call = iot_call.IotCall(session, IOT_DEVICE, iot_playback.build_playback_param(1000, 1000))
+        items = []
+        try:
+            with unittest.mock.patch.object(iot_call, "IDLE_TIMEOUT_S", 1):
+                await call.open()
+                async for item in call.units():
+                    items.append(item)
+                    await asyncio.sleep(1.2 if len(items) < 3 else 0)
+        finally:
+            await call.close()
+        self.check_items(items)
 
 
 if __name__ == "__main__":

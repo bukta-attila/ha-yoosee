@@ -5,7 +5,7 @@ import struct
 import time
 
 import _support  # noqa: F401
-from gwell import iot, iot_media, kcp
+from gwell import iot, iot_media, iot_playback, kcp
 from gwell.crypto import RC5
 
 TERM_ID = 0x8000000111223344
@@ -19,6 +19,7 @@ class FakeServer(asyncio.DatagramProtocol):
     def __init__(self, token=TOKEN, kick=False, camera=None, error=0, foreign=False):
         self.token, self.kick, self.key, self.camera, self.error = token, kick, None, camera, error
         self.foreign = foreign
+        self.receipts = []
         self.seen, self.heartbeat = [], asyncio.get_running_loop().create_future()
 
     def connection_made(self, transport):
@@ -73,17 +74,40 @@ class FakeServer(asyncio.DatagramProtocol):
                           bytes(16) + struct.pack("<QIHH", called, 0, self.error, 0))
                 return
             self.camera.ring(self, link, f.body[0x60:0x68])
+            self.camera.called = struct.unpack_from("<I", f.body, 0x70)[0], f.body[0x78:0x98], f.body[0x98]
             relays = struct.pack("<QH", 0, 0) + struct.pack(">H", self.port) + bytes((127, 0, 0, 1))
             magic, peer, mode = (0x7F, 99, iot.OPT_STATIC) if self.foreign else (f.magic, f.peer_id, iot.OPT_SESSION)
             self.send(addr, magic, iot.FT_CALL_ROUTES, peer, 78, mode | iot.OPT_NEED_ACK,
                       struct.pack("<HHIQQ", 2, 0, link, caller, called) + bytes(0x48) + b"\x01\0" + relays)
+        elif f.type == iot.FT_INNER and (request := iot_playback.parse_passthrough(f.body)):
+            self.send(addr, f.magic, f.type, f.peer_id, f.seq, iot.OPT_SESSION | iot.OPT_ACK, bytes(8))
+            for i, message in enumerate(self.camera.answer(request.message)):
+                body = iot_playback.PASSTHROUGH.pack(0, request.src, request.dst, 500 + i, len(message)) + message
+                self.send(addr, f.magic, iot.FT_INNER, f.peer_id, 600 + i, iot.OPT_SESSION | iot.OPT_NEED_ACK, body)
+        elif f.type == iot.FT_RECEIPT:
+            self.receipts.append(iot_playback.parse_passthrough(f.body).msg_id)
         elif f.type == iot.FT_INNER:
             self.camera.hung_up = iot.parse_inner(f.body)
             self.camera.stop()
 
 
+def stream_message(cmd, payload):
+    message = iot_playback.build_msg(cmd, 0, payload)
+    return iot_media.V1_MAGIC + struct.pack("<BBH", 0, 3, len(message)) + bytes(20) + message
+
+
+def record_list(version, page, pages, pkg, records):
+    head = iot_playback.LIST_HEAD.pack(version, pkg, page, pages, len(records), records[0][0] if records else 0, 1)
+    return head + b"alarm".ljust(17, b"\0") + b"".join(
+        iot_playback.LIST_ITEMS[version].pack(start - records[0][0], duration, 0) for start, duration in records)
+
+
 class FakeCamera:
-    def __init__(self, stream, *, wait_for_kick=False, reject=False, drop_every=0):
+    def __init__(self, stream, *, wait_for_kick=False, reject=False, drop_every=0, days=(), records=(), list_error=0,
+                 play_error=0):
+        self.days, self.records, self.list_error, self.play_error = days, records, list_error, play_error
+        self.played = self.called = None
+        self.requests = []
         self.stream, self.wait_for_kick, self.reject, self.drop_every = stream, wait_for_kick, reject, drop_every
         self.hung_up = self.task = self.addr = None
         self.sent = self.metered = 0
@@ -95,6 +119,32 @@ class FakeCamera:
         options = {"mtu": 1400, "snd_wnd": 256, "rcv_wnd": 256, "rcv_queue_limit": 256}
         self.data = kcp.KCP(link, self.out, **options)
         self.control = kcp.KCP(link | 0x80000000, self.out, **options)
+
+    def answer(self, message):
+        cmd, msg_id = message[1], struct.unpack_from("<I", message, 4)[0]
+        if self.list_error:
+            return [iot_playback.build_msg(iot_playback.CMD_ERROR, msg_id, struct.pack("<Q", self.list_error))]
+        version, start, end, count, page = struct.unpack_from("<BQQII", message, 8)
+        self.requests.append((cmd, start, end, page))
+        entries = [(d, 0) for d in self.days] if cmd == iot_playback.CMD_DATE_LIST else self.records
+        entries = [e for e in entries if start <= e[0] < end]
+        pages, entries = -(-len(entries) // count), entries[page * count:(page + 1) * count]
+        parts = [entries[:30], entries[30:]] if len(entries) > 30 else [entries]
+        return [iot_playback.build_msg(cmd, msg_id, record_list(
+            version, page, pages, iot_playback.LAST_PACKAGE if i == len(parts) - 1 else i, part))
+            for i, part in enumerate(parts)]
+
+    def play(self, conn_type, param):
+        if conn_type != iot.CALL_PLAYBACK:
+            assert param[0] == 2
+            return
+        assert self.called == (conn_type, param, param[0] | 0x40)
+        _, play_ms, file_ms, _, speed = struct.unpack_from("<BQQHI", param)
+        assert speed == 1000
+        self.played = file_ms, play_ms
+        over = stream_message(iot_playback.CMD_END_OF_FILE, struct.pack("<QII", file_ms, self.play_error, 0))
+        begin = stream_message(iot_playback.CMD_STREAM_BEGIN, struct.pack("<QQ17s", file_ms, file_ms + 6000, b"alarm"))
+        self.stream = over if self.play_error else begin + self.stream + over + begin + self.stream
 
     def stop(self):
         if self.task:
@@ -138,11 +188,12 @@ class FakeCamera:
             self.control.update(now)
             while (message := self.control.recv()) is not None:
                 for _, body in control.feed(message):
-                    assert struct.unpack_from("<I", body, 4)[0] == iot_media.CMD_INIT and body[20] == 2
+                    assert struct.unpack_from("<I", body, 4)[0] == iot_media.CMD_INIT
                     if self.reject:
                         self.reply(self.control, body, iot_media.CMD_REJECT, 7)
                     elif not accepted:
                         accepted = True
+                        self.play(struct.unpack_from("<I", body, 12)[0], body[20:52])
                         self.reply(self.data, body, iot_media.CMD_START)
                         self.reply(self.control, body, iot_media.CMD_ACCEPT)
             while (message := self.data.recv()) is not None:

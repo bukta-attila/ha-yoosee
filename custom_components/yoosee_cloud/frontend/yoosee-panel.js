@@ -225,6 +225,9 @@ class YooseePanel extends HTMLElement {
     rv.addEventListener('waiting', () => { const p = this.rec; if (p && !p.load && !p.done) { p.wait = true; this.render(); } });
     rv.addEventListener('playing', () => { const p = this.rec; if (p?.wait) { p.wait = false; this.render(); } });
     rv.addEventListener('ended', () => { const p = this.rec, s = this.D[p?.day]?.segs || [], i = s.findIndex(x => x[2] === p?.name), n = s[i + 1]; if (n && n[0] - s[i][1] < 5) this.play(n[0], p.day); });
+    const mine = s => /yoosee/.test(s || '');
+    addEventListener('error', e => { if (mine(e.filename) || mine(e.error?.stack)) this.note('panel error:', e.message); });
+    addEventListener('unhandledrejection', e => { if (mine(e.reason?.stack)) this.note('panel error:', e.reason); });
     document.addEventListener('visibilitychange', () => (document.hidden ? this.stopLive() : this.sync()));
     this.zBind();
     this.xBind();

@@ -517,6 +517,8 @@ class Controller:
                                 self._head = mux.head
                             elif key:
                                 self.keyframe = u.data
+                                if self._live_error:
+                                    _LOGGER.info("camera %s: live view works again", self.name)
                                 self._live_error = None
                                 self.keyframe_seq += 1
                             self._emit(data, key)

@@ -128,6 +128,8 @@ class Controller:
         self.keyframe_seq = 0
         self.ffmpeg = "ffmpeg"
         self._rtsp_failed_at: float | None = None
+        self.rtsp_lock = asyncio.Lock()
+        self.rtsp_live = 0
 
     @property
     def name(self) -> str:
@@ -301,6 +303,15 @@ class Controller:
             if self._active is me:
                 self._active = None
                 self.state = "ready" if self.client else "idle"
+
+    async def rtsp_stream(self, url: str) -> AsyncIterator[bytes]:
+        async with self.rtsp_lock:
+            self.rtsp_live += 1
+        try:
+            async for chunk in local.rtsp_ts(self.ffmpeg, url):
+                yield chunk
+        finally:
+            self.rtsp_live -= 1
 
     async def live_stream(self) -> AsyncIterator[bytes]:
         if self._busy():

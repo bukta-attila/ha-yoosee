@@ -23,6 +23,9 @@ from .gwell.audio import AacEncoder
 from .gwell.av import AudioUnit
 from .gwell.client import GwellClient, GwellError, SessionExpired
 from .gwell.flv import FlvMuxer
+from .gwell.iot import is_iot_device
+from .gwell.iot_call import IotCall
+from .gwell.iot_session import IotAuthError, IotSession
 from .gwell.playback import Unsupported, stream_fmp4, stream_live
 from .login import LoginFailed, LoginUnavailable, account_from_dict, account_login, account_to_dict, load_app_keys
 
@@ -42,6 +45,9 @@ class Account:
         self._addr_lock = asyncio.Lock()
         self._addrs: dict[int, str] = {}
         self._addr_at: float | None = None
+        self._iot: IotSession | None = None
+        self._iot_lock = asyncio.Lock()
+        self._iot_users = 0
         self.options = dict(entry.options)
         subentries = camera_subentries(entry)
         self.subentry_state = {sid: dict(s.data) for sid, s in subentries.items()}
@@ -93,6 +99,34 @@ class Account:
                 self._addr_at = time.monotonic()
             return self._addrs.get(dev_id)
 
+    async def _iot_sign_in(self) -> IotSession:
+        session = IotSession(await self.account())
+        try:
+            await session.start()
+        except IotAuthError:
+            session = IotSession(await self.account(force=True))
+            await session.start()
+        return session
+
+    async def iot_units(self, dev_id: int) -> AsyncIterator:
+        call = None
+        self._iot_users += 1
+        try:
+            async with self._iot_lock:
+                if self._iot is None or not self._iot.alive:
+                    self._iot = await self._iot_sign_in()
+            call = IotCall(self._iot, dev_id)
+            await call.open()
+            async for unit in call.units():
+                yield unit
+        finally:
+            if call:
+                await call.close()
+            self._iot_users -= 1
+            if not self._iot_users and self._iot:
+                self._iot.close()
+                self._iot = None
+
     async def release(self, keep: Controller) -> None:
         for c in self.cameras.values():
             if c is not keep and c.client:
@@ -130,10 +164,15 @@ class Controller:
         self._rtsp_failed_at: float | None = None
         self.rtsp_lock = asyncio.Lock()
         self.rtsp_live = 0
+        self._live_error: str | None = None
 
     @property
     def name(self) -> str:
         return self.subentry.title or str(self.dev_id)
+
+    @property
+    def is_iot(self) -> bool:
+        return is_iot_device(self.dev_id)
 
     @property
     def live_camera(self) -> str | None:
@@ -182,6 +221,8 @@ class Controller:
         return any(c._active and not c._active.done() for c in self.hub.cameras.values())
 
     async def _client(self) -> GwellClient:
+        if self.is_iot:
+            raise GwellError("recordings of this camera type are not supported yet")
         self._last_use = time.monotonic()
         async with self._lock:
             if self.client and self.client.alive:
@@ -380,9 +421,8 @@ class Controller:
                 self._emit(data, False)
 
         try:
-            media = await self._media()
+            gen = self.hub.iot_units(self.dev_id) if self.is_iot else stream_live(await self._media())
             self.state = "streaming"
-            gen = stream_live(media)
             try:
                 async for unit in gen:
                     self._last_use = time.monotonic()
@@ -402,11 +442,12 @@ class Controller:
                                 self._head = mux.head
                             elif key:
                                 self.keyframe = u.data
+                                self._live_error = None
                                 self.keyframe_seq += 1
                             self._emit(data, key)
                     pending.clear()
                     if mux.unsupported:
-                        raise Unsupported(mux.unsupported)
+                        raise Unsupported(f"video format {mux.unsupported} is not supported")
             finally:
                 await gen.aclose()
                 if enc:
@@ -414,7 +455,9 @@ class Controller:
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            _LOGGER.debug("live ended: %s", e)
+            if str(e) != self._live_error:
+                _LOGGER.warning("camera %s: live view failed: %s", self.name, e)
+            self._live_error = str(e)
             end = e
         finally:
             subs, self._subs = self._subs, set()

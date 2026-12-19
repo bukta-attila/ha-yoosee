@@ -20,7 +20,11 @@ FT_KICKOFF = 0x0A
 FT_CERTIFY = 0x0C
 FT_LIST = 0x15
 FT_HEARTBEAT = 0xA0
+FT_CALL_ROUTES = 0xA3
+FT_CALLING = 0xA4
+FT_CALL_ERROR = 0xA5
 FT_INIT_INFO = 0xA6
+FT_INNER = 0xB9
 
 OPT_STATIC = 1 << 16
 OPT_SESSION = 2 << 16
@@ -43,6 +47,13 @@ APP_VERSION = 0x002E062F
 INIT_CAPS = 0x28100000
 INIT_TAIL = bytes.fromhex("010000008008")
 NAT_UNKNOWN = 4
+CALL_FLAGS = 0x4581
+CALL_LIVE = 1
+INNER_HANGUP = 0
+INNER_ENDINGS = (0, 2, 3, 4)
+HANGUP_CODE = 0x4E22
+RELAY_TCP = 4
+RELAY_MAX = 16
 
 _M = 0xFFFFFFFF
 _M64 = 0xFFFFFFFFFFFFFFFF
@@ -78,6 +89,13 @@ class Device:
     status: int
     srv_id: int
     tid: bytes
+
+
+@dataclass(frozen=True)
+class CallRoutes:
+    link_id: int
+    lan: tuple[str, int]
+    relays: tuple[tuple[str, int], ...]
 
 
 def is_iot_device(device_id: int) -> bool:
@@ -248,3 +266,44 @@ def build_ack(frame: Frame, key: RC5 | None = None) -> bytes:
     mode = OPT_STATIC if frame.opt >> 16 & 3 == 1 else OPT_SESSION
     return _seal(_plain(frame.magic, frame.type, frame.peer_id, frame.seq, OPT_ACK | mode,
                         struct.pack("<HHI", 4, 0, 0)), key)
+
+
+def _ip(b: bytes, offset: int) -> str:
+    return str(ipaddress.IPv4Address(b[offset:offset + 4]))
+
+
+def build_calling(session_id: int, key: RC5, seq: int, *, link_id: int, tid: int, device_id: int, ip: str, port: int,
+                  mtp_key: bytes, stream_id: int, param: bytes, rand=os.urandom) -> bytes:
+    body = (struct.pack("<HHIQQ", CALL_FLAGS, 0, link_id, tid, device_id & _M64)
+            + struct.pack("<6H4x4s16x", 0, 1, 0, port, 0, 0, ipaddress.IPv4Address(ip).packed) + bytes(0x24)
+            + mtp_key + struct.pack("<4I", 0, stream_id, CALL_LIVE, 1) + param + param[:1])
+    return _seal(_plain(MAGIC_SESSION, FT_CALLING, session_id, seq, OPT_SESSION | OPT_NEED_ACK | _salt(rand), body), key)
+
+
+def parse_call_routes(body: bytes) -> CallRoutes:
+    count = min(body[0x60], RELAY_MAX)
+    if body[0] & 2 or len(body) < 0x62 + 16 * count:
+        raise ValueError("unsupported IoTVideo route list")
+    relays = []
+    for o in range(0x62, 0x62 + 16 * count, 16):
+        flags, little = struct.unpack_from("<HH", body, o + 8)
+        ports = (little,) if flags & RELAY_TCP else (struct.unpack_from(">H", body, o + 10)[0], little)
+        relays += [(_ip(body, o + 12), port) for port in ports if port]
+    return CallRoutes(struct.unpack_from("<I", body, 4)[0], (_ip(body, 0x4C), struct.unpack_from("<H", body, 0x42)[0]),
+                      tuple(dict.fromkeys(relays)))
+
+
+def parse_call_error(body: bytes) -> tuple[int, int]:
+    return struct.unpack_from("<Q", body, 0x10)[0], struct.unpack_from("<H", body, 0x1C)[0]
+
+
+def build_hangup(session_id: int, key: RC5, seq: int, *, link_id: int, tid: int, device_id: int, rand=os.urandom) -> bytes:
+    body = (struct.pack("<IQQ", 1, device_id & _M64, tid) + rand(4) + bytes(4)
+            + struct.pack("<4I", INNER_HANGUP, link_id, link_id, HANGUP_CODE) + bytes(8))
+    return _seal(_plain(MAGIC_SESSION, FT_INNER, session_id, seq, OPT_SESSION | OPT_NEED_ACK | _salt(rand), body), key)
+
+
+def parse_inner(body: bytes) -> tuple[int, int] | None:
+    if not body[0] & 1:
+        return None
+    return body[0x1C], struct.unpack_from("<I", body, 0x20)[0]

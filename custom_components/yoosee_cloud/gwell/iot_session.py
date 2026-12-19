@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import socket
 import struct
 import time
 
 from . import iot
+from .client import GwellError
 from .cloud import P2PAccount
 from .crypto import RC5
+from .iot_media import MTP_MAGIC, mtp_link
+
+_LOGGER = logging.getLogger(__name__)
 
 RESEND_S = 0.6
 LIST_TIMEOUT_S = 5.0
@@ -18,9 +23,15 @@ INIT_TIMEOUT_S = 18.0
 HEARTBEAT_RESEND_S = 2.0
 HEARTBEAT_TIMEOUT_S = 20.0
 HEARTBEAT_INTERVAL_S = 50
+CALL_TIMEOUT_S = 6.0
+AUTH_CODES = (1, 4)
 
 
-class IotError(Exception):
+class IotError(GwellError):
+    pass
+
+
+class IotAuthError(IotError):
     pass
 
 
@@ -33,27 +44,56 @@ class IotSession(asyncio.DatagramProtocol):
         self._token = bytes.fromhex(account.access_token)
         self._list = (list_host, list_port)
         self._seq = struct.unpack("<I", os.urandom(4))[0]
-        self._pending: dict[int, tuple[int, asyncio.Future]] = {}
+        self._pending: dict[int, tuple[int, asyncio.Future, bool]] = {}
         self._transport: asyncio.DatagramTransport | None = None
         self._heartbeat: asyncio.Task | None = None
         self._key: RC5 | None = None
         self._session_id = 0
         self._server: tuple[str, int] | None = None
         self.devices: list[iot.Device] = []
+        self.calls: dict[int, object] = {}
+        self._call_lock = asyncio.Lock()
+        self._ip = ""
+        self._port = 0
         self.heartbeat_interval = HEARTBEAT_INTERVAL_S
         self.closed: asyncio.Future = asyncio.get_running_loop().create_future()
+
+    @property
+    def tid(self) -> int:
+        return self._tid
+
+    @property
+    def alive(self) -> bool:
+        return self._heartbeat is not None and not self.closed.done()
+
+    def sendto(self, data: bytes, addr: tuple[str, int]) -> None:
+        if not self._transport.is_closing():
+            self._transport.sendto(data, addr)
+
+    async def call(self, **params) -> None:
+        seq = self._next_seq()
+        wire = iot.build_calling(self._session_id, self._key, seq, tid=self._tid, ip=self._ip, port=self._port, **params)
+        async with self._call_lock:
+            await self._request(wire, [self._server], iot.FT_CALLING, seq, CALL_TIMEOUT_S, ack_only=True)
+
+    def hang_up(self, link_id: int, device_id: int) -> None:
+        if self.alive:
+            self.sendto(iot.build_hangup(self._session_id, self._key, self._next_seq(), link_id=link_id, tid=self._tid,
+                                         device_id=device_id), self._server)
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
         self._transport, _ = await loop.create_datagram_endpoint(lambda: self, local_addr=("0.0.0.0", 0))
         try:
             await self._login(loop)
+            self._ip = await asyncio.to_thread(_local_ip, self._server)
         except (OSError, ValueError, struct.error) as e:
             self.close()
             raise IotError(f"IoTVideo sign-in failed ({type(e).__name__})") from e
         except BaseException:
             self.close()
             raise
+        self._port = self._transport.get_extra_info("sockname")[1]
         self._heartbeat = asyncio.create_task(self._keep_alive())
 
     def close(self) -> None:
@@ -80,7 +120,7 @@ class IotSession(asyncio.DatagramProtocol):
                                        [self._server], iot.FT_CERTIFY, seq, CERTIFY_TIMEOUT_S)
         error, session_id = iot.parse_certify_resp(frame.body)
         if error:
-            raise IotError(f"IoTVideo server refused the account (code {error})")
+            raise IotAuthError(f"IoTVideo server refused the account (code {error})")
         self._key, self._session_id = RC5(material), session_id
         seq = self._next_seq()
         frame, _ = await self._request(iot.build_init_info(session_id, self._key, seq), [self._server],
@@ -90,15 +130,13 @@ class IotSession(asyncio.DatagramProtocol):
             raise IotError(f"IoTVideo sign-in refused (code {error})")
 
     async def _keep_alive(self) -> None:
-        ip = await asyncio.to_thread(_local_ip, self._server)
-        port = self._transport.get_extra_info("sockname")[1]
         counter = 0
         try:
             while True:
                 counter += 1
                 seq = self._next_seq()
                 frame, _ = await self._request(
-                    iot.build_heartbeat(self._session_id, self._key, seq, counter, ip, port), [self._server],
+                    iot.build_heartbeat(self._session_id, self._key, seq, counter, self._ip, self._port), [self._server],
                     iot.FT_HEARTBEAT, seq, HEARTBEAT_TIMEOUT_S, HEARTBEAT_RESEND_S)
                 if len(frame.body) > 9 and 10 <= frame.body[9] <= 60:
                     self.heartbeat_interval = frame.body[9]
@@ -111,9 +149,9 @@ class IotSession(asyncio.DatagramProtocol):
         return self._seq
 
     async def _request(self, wire: bytes, addrs: list, ftype: int, seq: int, timeout: float,
-                       resend: float = RESEND_S) -> tuple[iot.Frame, tuple[str, int]]:
+                       resend: float = RESEND_S, *, ack_only: bool = False) -> tuple[iot.Frame, tuple[str, int]]:
         future = asyncio.get_running_loop().create_future()
-        self._pending[ftype] = seq, future
+        self._pending[ftype] = seq, future, ack_only
         try:
             async with asyncio.timeout(timeout):
                 while True:
@@ -128,15 +166,21 @@ class IotSession(asyncio.DatagramProtocol):
             del self._pending[ftype]
 
     def _fail(self, error: IotError) -> None:
-        for _, future in self._pending.values():
+        for _, future, _ in self._pending.values():
             if not future.done():
                 future.set_exception(error)
+        for call in list(self.calls.values()):
+            call.fail(error)
         if not self.closed.done():
             self.closed.set_exception(error)
             self.closed.exception()
         self.close()
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        if data[:1] == MTP_MAGIC:
+            if call := self.calls.get(mtp_link(data)):
+                call.on_mtp(data, addr)
+            return
         try:
             frame = iot.decode(data, self._key)
         except ValueError:
@@ -149,15 +193,38 @@ class IotSession(asyncio.DatagramProtocol):
             self._fail(IotError("IoTVideo session was taken over by another sign-in"))
             return
         ack = bool(frame.opt & iot.OPT_ACK)
-        seq, future = self._pending.get(frame.type if ack else frame.type - 1, (0, None))
+        if not ack and frame.type in (iot.FT_CALL_ROUTES, iot.FT_CALL_ERROR, iot.FT_INNER):
+            self._on_call_frame(frame)
+            return
+        seq, future, ack_only = self._pending.get(frame.type if ack else frame.type - 1, (0, None, False))
         if future is None or future.done():
             return
         if ack:
             code = struct.unpack_from("<H", frame.body, 2)[0]
             if frame.seq == seq and code:
-                future.set_exception(IotError(f"IoTVideo server rejected step 0x{frame.type:02x} (code {code})"))
+                error = IotAuthError if frame.type == iot.FT_CERTIFY and code in AUTH_CODES else IotError
+                future.set_exception(error(f"IoTVideo server rejected step 0x{frame.type:02x} (code {code})"))
+            elif frame.seq == seq and ack_only:
+                future.set_result((frame, addr))
         elif not frame.opt & iot.OPT_RESP or frame.ref == seq:
             future.set_result((frame, addr))
+
+    def _on_call_frame(self, frame: iot.Frame) -> None:
+        try:
+            if frame.type == iot.FT_CALL_ROUTES:
+                routes = iot.parse_call_routes(frame.body)
+                if call := self.calls.get(routes.link_id):
+                    call.on_routes(routes)
+            elif frame.type == iot.FT_CALL_ERROR:
+                device_id, code = iot.parse_call_error(frame.body)
+                for call in list(self.calls.values()):
+                    if call.device_id == device_id:
+                        call.on_error(code)
+            elif (inner := iot.parse_inner(frame.body)) and inner[0] in iot.INNER_ENDINGS:
+                if call := self.calls.get(inner[1]):
+                    call.fail(IotError(f"camera ended the call (reason {inner[0]})"))
+        except (ValueError, IndexError, struct.error) as e:
+            _LOGGER.debug("unreadable IoTVideo call frame 0x%02x, %d bytes (%s)", frame.type, len(frame.body), e)
 
 
 def _now_ms() -> int:

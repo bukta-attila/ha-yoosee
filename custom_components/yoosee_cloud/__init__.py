@@ -12,6 +12,7 @@ from .api import LiveView, StreamView, async_register_ws
 from .const import (CONF_DEVICE_ID, CONF_DEVICES, CONF_LIVE, CONF_RTSP_PASSWORD, CONF_SIDEBAR, CONF_SOURCE, DOMAIN,
                     ENTRY_VERSION, PANEL_ELEMENT, PANEL_URL, PANEL_VERSION, SOURCE_AUTO, STATIC_URL, SUBENTRY_CAMERA)
 from .controller import Account, camera_subentries
+from .debug import start_recording
 
 _FRONTEND = Path(__file__).parent / "frontend"
 PLATFORMS = ["camera"]
@@ -41,6 +42,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    start_recording()
     if not hass.data.get(DOMAIN + "_http"):
         await hass.http.async_register_static_paths([StaticPathConfig(STATIC_URL, str(_FRONTEND), False)])
         hass.http.register_view(StreamView())

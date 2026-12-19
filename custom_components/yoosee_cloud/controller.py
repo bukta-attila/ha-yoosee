@@ -30,6 +30,7 @@ from .gwell.playback import Unsupported, stream_fmp4, stream_live
 from .login import LoginFailed, LoginUnavailable, account_from_dict, account_login, account_to_dict, load_app_keys
 
 _LOGGER = logging.getLogger(__name__)
+LOGGED_UNITS = 20
 
 
 def camera_subentries(entry: ConfigEntry) -> dict:
@@ -97,6 +98,7 @@ class Account:
                 self._addrs.pop(dev_id, None)
                 self._addrs.update(found)
                 self._addr_at = time.monotonic()
+                _LOGGER.debug("local network: %d cameras answered, this one %s", len(found), dev_id in found)
             return self._addrs.get(dev_id)
 
     async def _iot_sign_in(self) -> IotSession:
@@ -414,6 +416,7 @@ class Controller:
         mux = FlvMuxer()
         enc = None
         pending = []
+        units = 0
         end = None
 
         def on_aac(pts: int, aac: bytes) -> None:
@@ -426,6 +429,11 @@ class Controller:
             try:
                 async for unit in gen:
                     self._last_use = time.monotonic()
+                    units += 1
+                    if units <= LOGGED_UNITS:
+                        data = unit.frames[0] if isinstance(unit, AudioUnit) else unit.data
+                        _LOGGER.debug("%s %d: pts %d, %d bytes, %s", type(unit).__name__, units, unit.pts, len(data),
+                                      data[:32].hex())
                     if isinstance(unit, AudioUnit):
                         if enc is None and mux.head is None:
                             enc = AacEncoder(self.ffmpeg, on_aac)

@@ -225,7 +225,8 @@ class GwellClient:
             if not ack_f and not resp_f:
                 self.sendto(frame, self.server)
                 return None
-            for _ in range(tries):
+            for attempt in range(tries):
+                _LOGGER.debug("send 0x%02x, try %d, %d bytes", sub, attempt + 1, len(frame))
                 self.sendto(frame, self.server)
                 waits = [f for f in (ack_f, resp_f) if f and not f.done()]
                 if not waits:
@@ -287,6 +288,7 @@ class GwellClient:
         except ValueError:
             _LOGGER.debug("undecodable gute frame 0x%02x", data[1])
             return
+        _LOGGER.debug("got 0x%02x%s, %d bytes, flags 0x%08x", f.subtype, " ack" if f.is_ack else "", len(f.body), f.flags)
         if self.codec.needs_ack(f):
             self.sendto(self.codec.ack(f), addr)
         if f.is_ack:

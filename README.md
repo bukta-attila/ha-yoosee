@@ -31,6 +31,8 @@ It speaks the same cloud and local protocols as the Yoosee mobile app, so you do
 
 Contributions are welcome. If anything is missing or broken, open an [issue](https://github.com/bukta-attila/ha-yoosee/issues) and let me know what happened.
 
+If a camera does not work, open the Yoosee panel in the sidebar, pick the camera, try it once more, press **Download debug log** at the bottom and attach the file to the issue. It holds the latest detailed events of this integration only. Passwords, tokens, camera IDs, names and IP addresses are removed.
+
 ## Install
 
 [![Open your Home Assistant instance and open this repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=bukta-attila&repository=ha-yoosee&category=integration)

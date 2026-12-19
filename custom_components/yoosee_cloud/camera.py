@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import contextvars
 import logging
 import time
@@ -17,6 +16,7 @@ from .api import live_url
 from .const import CONF_DEVICE_ID, DOMAIN, RTSP_SNAPSHOT_TTL_S, SNAPSHOT_TTL_S, SOURCE_LOCAL
 from .controller import Controller, camera_subentries
 from .gwell.client import GwellError
+from .local import jpeg, rtsp_jpeg
 from .login import LoginUnavailable
 
 _LOGGER = logging.getLogger(__name__)
@@ -34,27 +34,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         async_add_entities([YooseeCamera(c)], config_subentry_id=sid)
 
 
-async def _jpeg(ffmpeg: str, source: list[str], data: bytes | None = None) -> bytes | None:
-    proc = await asyncio.create_subprocess_exec(
-        ffmpeg, "-hide_banner", "-loglevel", "error", *source, "-frames:v", "1", "-f", "image2", "-c:v", "mjpeg",
-        "pipe:1", stdin=asyncio.subprocess.PIPE if data else asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-    try:
-        out, _ = await asyncio.wait_for(proc.communicate(data), 10)
-    except TimeoutError:
-        proc.kill()
-        await proc.wait()
-        return None
-    return out or None
-
-
 async def to_jpeg(ffmpeg: str, h264: bytes) -> bytes | None:
-    return await _jpeg(ffmpeg, ["-f", "h264", "-i", "pipe:0"], h264)
-
-
-async def rtsp_jpeg(ffmpeg: str, url: str) -> bytes | None:
-    return await _jpeg(ffmpeg, ["-rtsp_transport", "udp", "-timeout", "3000000", "-analyzeduration", "500000", "-probesize", "32768",
-                                "-allowed_media_types", "video", "-i", url])
+    return await jpeg(ffmpeg, ["-f", "h264", "-i", "pipe:0"], h264)
 
 
 class YooseeCamera(Camera):

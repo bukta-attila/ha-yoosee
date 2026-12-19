@@ -27,5 +27,10 @@
   "login": "The Yoosee account is not signed in yet.",
   "play_err": "Could not play the recording",
   "snap_err": "Snapshot failed",
-  "snap_ok": "Snapshot saved"
+  "snap_ok": "Snapshot saved",
+  "debug": "Debug",
+  "debug_get": "Download debug log",
+  "debug_hint": "If something does not work, try it once more, then download this file and attach it to your GitHub issue. It holds the latest events of the Yoosee integration only, without passwords, IDs, names or IP addresses.",
+  "debug_ok": "Debug log saved",
+  "debug_err": "Could not create the debug log"
 }

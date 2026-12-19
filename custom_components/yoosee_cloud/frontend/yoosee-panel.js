@@ -80,7 +80,7 @@ ha-icon{--mdc-icon-size:22px;display:flex}
 .seek button:active{transform:scale(.94)}
 .seek ha-icon{--mdc-icon-size:20px}
 .hint{font-size:13px;color:var(--mu);text-align:center;margin:0}
-.hint:empty{display:none}
+.hint:empty,.dbg[hidden]{display:none}
 .shade.dcal{background:transparent;display:block;animation:fd .15s}
 .dcalbox{position:fixed;width:320px;max-width:calc(100vw - 24px);max-height:76vh;overflow:auto;background:var(--sh);border-radius:16px;padding:14px 16px;display:flex;flex-direction:column;gap:12px;box-shadow:0 12px 44px rgba(0,0,0,.5);animation:pop .16s ease}
 @keyframes pop{from{opacity:0;transform:scale(.96)}}
@@ -135,10 +135,12 @@ class YooseePanel extends HTMLElement {
         <div class="gh"><span>${t('playback')}</span><button class="daybtn" data-a="cal"></button></div>
         <div class="zt"><div class="zq"><div class="zw"><i class="zp"></i><div class="zs"><div class="rrbox"></div><div class="zk"></div></div><i class="zp"></i></div></div><i class="zc"></i><span class="zl"></span></div>
         <div class="seek"><button data-a="seek:-10" aria-label="${t('seek_back')}">${icon('rewind-10')}</button><button class="z" data-a="zoom:-1" aria-label="${t('zoom_out')}">${icon('magnify-minus-outline')}</button><button class="z" data-a="zoom:1" aria-label="${t('zoom_in')}">${icon('magnify-plus-outline')}</button><button data-a="seek:10" aria-label="${t('seek_fwd')}">${icon('fast-forward-10')}</button></div>
-        <p class="hint"></p><div class="calin"></div></div></div></div>
+        <p class="hint"></p><div class="calin"></div>
+        <div class="gh dbg" hidden><span>${t('debug')}</span><button class="daybtn" data-a="dbg">${icon('bug-outline')}<span>${t('debug_get')}</span></button></div><p class="hint dbg" hidden>${t('debug_hint')}</p></div></div></div>
       <div class="sh"></div><div class="toast" hidden></div></div>`;
     const $ = s => r.querySelector(s);
     Object.assign(this, { scr: $('.scr'), h1: $('h1'), csel: $('select'), stage: $('.stage'), post: $('.post'), box: $('.box'), lv: $('.lv'), rv: $('.rv'), ov: $('.ov'), rest: $('.rest'), sh: $('.sh'), tst: $('.toast'), cbar: $('.cbar'), daybtn: $('.daybtn'), zt: $('.zt'), zq: $('.zq'), zw: $('.zw'), zs: $('.zs'), rrbox: $('.rrbox'), zk: $('.zk'), zl: $('.zl'), hintEl: $('.hint'), calin: $('.calin') });
+    for (const x of r.querySelectorAll('.dbg')) x.hidden = !this._hass.user?.is_admin;
     this.zIn = r.querySelector('[data-a="zoom:1"]');
     this.zOut = r.querySelector('[data-a="zoom:-1"]');
     this.Z = { w: 0, prog: null, f: false, u: false, raf: null, pn: null, t0: null, m: null, kr: null, c: null, st: null };
@@ -619,6 +621,7 @@ class YooseePanel extends HTMLElement {
     }
     if (a === 'shot') return this.shot();
     if (a === 'fs') return this.fs();
+    if (a === 'dbg') return this.debug();
     if (a === 'live') return this.toLive();
     if (a === 'retry') { this.liveErr = null; this.tries = 0; return this.sync(); }
     if (a === 'seek') return this.seekBy(+v);
@@ -653,14 +656,25 @@ class YooseePanel extends HTMLElement {
     if (!blob) return this.toast(this.t('snap_err'));
     const fl = this.shadowRoot.querySelector('.flash');
     fl.classList.remove('go'); void fl.offsetWidth; fl.classList.add('go');
-    const d = new Date(), name = `${this.c.name}-${dkey(d)}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.jpg`.replace(/[\\/:*?"<>|\s]+/g, '_');
-    const file = new File([blob], name, { type: 'image/jpeg' });
-    if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); return; } catch (e) { if (e?.name === 'AbortError') return; } }
+    if (await this.save(blob, this.c.name, 'jpg')) this.toast(this.t('snap_ok'));
+  }
+
+  async debug() {
+    try {
+      const { text } = await this.ws({ type: 'yoosee_cloud/debug' });
+      if (await this.save(new Blob([text], { type: 'text/plain' }), 'yoosee-debug', 'log')) this.toast(this.t('debug_ok'), 4000);
+    } catch (e) { this.toast(this.t('debug_err'), 4000); }
+  }
+
+  async save(blob, title, ext) {
+    const d = new Date(), name = `${title}-${dkey(d)}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${ext}`.replace(/[\\/:*?"<>|\s]+/g, '_');
+    const file = new File([blob], name, { type: blob.type });
+    if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); return false; } catch (e) { if (e?.name === 'AbortError') return false; } }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob); a.download = name;
     document.body.append(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    this.toast(this.t('snap_ok'));
+    return true;
   }
 
   fs() {

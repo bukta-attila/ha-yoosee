@@ -28,6 +28,9 @@ METER_LIVE_S = 2.0
 KICK_AFTER_S = 2.0
 IDLE_TIMEOUT_S = 15.0
 QUEUE_RECORDS = 512
+STATS_TICKS = 100
+STREAMING_STATS_TICKS = 6000
+LOGGED_RECORDS = 20
 PENDING_CODES = (0, 8050)
 CALL_ERRORS = {
     8000: "camera is offline",
@@ -61,7 +64,8 @@ class IotCall:
         self._candidates: list[tuple[tuple[str, int], bool]] = []
         self._round = 0
         self._step = "calling"
-        self._mtp_kinds: set[int] = set()
+        self._seen: set[tuple] = set()
+        self._packets = self._records = 0
         self._camera_started = False
         self._received = 0
         self._parser = iot_media.MediaParser()
@@ -93,8 +97,7 @@ class IotCall:
         self._step = "looking for a path"
         self._tasks = [asyncio.create_task(self._meter_loop()), asyncio.create_task(self._kcp_loop())]
         path = await self._wait(self._path, PATH_TIMEOUT_S, "no route to the camera answered")
-        _LOGGER.debug("connected over %s in round %d", f"relay address {self._candidates.index(path)}" if path[1] else "lan",
-                      self._round)
+        _LOGGER.debug("connected over %s in round %d", self._label(*path), self._round)
         self._step = "requesting live view"
         async with asyncio.timeout(ACCEPT_TIMEOUT_S) as limit:
             try:
@@ -142,9 +145,8 @@ class IotCall:
                     yield item
 
     async def close(self) -> None:
-        _LOGGER.debug("call ended while %s: mtp %s, control acked %d, camera start %s, %d bytes, %d skipped", self._step,
-                      sorted(map(hex, self._mtp_kinds)), self._control.snd_una, self._camera_started, self._received,
-                      self._parser.skipped)
+        _LOGGER.debug("call ended while %s: %d packets, control acked %d, camera start %s, %d bytes, %d skipped", self._step,
+                      self._packets, self._control.snd_una, self._camera_started, self._received, self._parser.skipped)
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -174,6 +176,15 @@ class IotCall:
             raise IotError(message)
         return future.result()
 
+    def _label(self, addr: tuple[str, int], relayed: bool) -> str:
+        known = (addr, relayed) in self._candidates
+        return f"{'relay' if relayed else 'lan'} {self._candidates.index((addr, relayed)) if known else 'from another address'}"
+
+    def _log_stats(self) -> None:
+        for name, k in (("data", self._data), ("control", self._control)):
+            _LOGGER.debug("%s channel: %d packets in all, received to %d, %d out of order, %d waiting, sent %d, acked %d",
+                          name, self._packets, k.rcv_nxt, len(k.rcv_buf), len(k.rcv_queue), k.snd_nxt, k.snd_una)
+
     def _send_mtp(self, payload: bytes, kind: int, addr: tuple[str, int], relayed: bool) -> None:
         kind |= iot_media.MTP_RELAY if relayed else iot_media.MTP_DIRECT
         self._session.sendto(iot_media.build_mtp(payload, kind, self.device_id if relayed else None), addr)
@@ -198,7 +209,11 @@ class IotCall:
                 await asyncio.wait([self._path], timeout=METER_FAST_S if self._round < FAST_METERS else METER_SLOW_S)
 
     async def _kcp_loop(self) -> None:
+        ticks = 0
         while True:
+            ticks += 1
+            if ticks % (STREAMING_STATS_TICKS if self._step == "streaming" else STATS_TICKS) == 0:
+                self._log_stats()
             if self._path.done():
                 now = int(time.monotonic() * 1000) & 0xFFFFFFFF
                 self._data.update(now)
@@ -212,7 +227,12 @@ class IotCall:
     def on_mtp(self, data: bytes, addr: tuple[str, int]) -> None:
         kind, payload = iot_media.parse_mtp(data)
         relayed = bool(kind & 0x60)
-        self._mtp_kinds.add(kind)
+        self._packets += 1
+        seen = kind, payload[1] if kind & iot_media.MTP_CONTROL else None, addr
+        if seen not in self._seen:
+            self._seen.add(seen)
+            _LOGGER.debug("first packet of kind 0x%02x/%s, %d bytes, %s", kind, seen[1], len(payload),
+                          self._label(addr, relayed))
         if not kind & iot_media.MTP_CONTROL:
             self._control.input(payload)
             self._data.input(payload)
@@ -234,6 +254,9 @@ class IotCall:
 
     def _on_records(self, records: list[tuple[int, bytes]]) -> None:
         for kind, body in records:
+            self._records += 1
+            if self._records <= LOGGED_RECORDS or kind != iot_media.TLV_AV:
+                _LOGGER.debug("record type %d, %d bytes, %s", kind, len(body), body[:32].hex())
             if kind == iot_media.TLV_AV:
                 self._av.put_nowait(body)
             elif kind == iot_media.TLV_CONTROL:

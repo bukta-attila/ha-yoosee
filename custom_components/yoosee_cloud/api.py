@@ -16,6 +16,7 @@ from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN, LIVE_URL, STREAM_URL, STREAM_URL_TTL_S
 from .controller import Controller
+from .debug import debug_log
 from .gwell import fmp4, gute
 from .gwell.client import GwellError
 from .login import LoginUnavailable
@@ -50,6 +51,7 @@ def _hms(t) -> str:
 
 def _err(connection, msg_id, e: Exception) -> None:
     code = "login_unavailable" if isinstance(e, LoginUnavailable) else "camera_error"
+    _LOGGER.debug("request failed: %s: %s", type(e).__name__, e)
     connection.send_error(msg_id, code, str(e))
 
 
@@ -132,9 +134,20 @@ async def ws_stop(hass, connection, msg):
     connection.send_result(msg["id"], {})
 
 
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/debug", **_TARGET})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_debug(hass, connection, msg):
+    c = _ctrl(hass, msg.get("entry_id"), msg.get("device_id"))
+    if c is None:
+        connection.send_error(msg["id"], "not_found", "no such camera")
+        return
+    connection.send_result(msg["id"], {"text": await debug_log(hass, c)})
+
+
 @callback
 def async_register_ws(hass: HomeAssistant) -> None:
-    for cmd in (ws_cameras, ws_days, ws_recordings, ws_clip, ws_stop):
+    for cmd in (ws_cameras, ws_days, ws_recordings, ws_clip, ws_stop, ws_debug):
         websocket_api.async_register_command(hass, cmd)
 
 

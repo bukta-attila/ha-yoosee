@@ -113,11 +113,13 @@ class IotSession(asyncio.DatagramProtocol):
         frame, _ = await self._request(iot.build_list(self._tid, seq), [i[4] for i in infos],
                                        iot.FT_LIST, seq, LIST_TIMEOUT_S)
         servers = iot.parse_list_resp(frame.body)
+        _LOGGER.debug("server list: %d servers, ports %s", len(servers), [s.ports for s in servers])
         seq = self._next_seq()
         _, self._server = await self._request(iot.build_detect(self._tid, seq, _now_ms()),
                                               [(s.ip, s.ports[0]) for s in servers],
                                               iot.FT_DETECT, seq, DETECT_TIMEOUT_S)
         self.srv_id = next((s.srv_id for s in servers if s.ip == self._server[0]), 0)
+        _LOGGER.debug("using server %d, port %d", self.srv_id, self._server[1])
         seq, material = self._next_seq(), os.urandom(32)
         frame, _ = await self._request(iot.build_certify(self._tid, self._token, seq, _now_ms(), material),
                                        [self._server], iot.FT_CERTIFY, seq, CERTIFY_TIMEOUT_S)
@@ -131,6 +133,8 @@ class IotSession(asyncio.DatagramProtocol):
         error, self.devices = iot.parse_init_info_resp(frame.body)
         if error:
             raise IotError(f"IoTVideo sign-in refused (code {error})")
+        _LOGGER.debug("signed in, %d cameras: %s", len(self.devices),
+                      [f"online {d.online} status {d.status} server {d.srv_id}" for d in self.devices])
 
     async def _keep_alive(self) -> None:
         counter = 0
@@ -157,7 +161,10 @@ class IotSession(asyncio.DatagramProtocol):
         self._pending[ftype] = seq, future, ack_only
         try:
             async with asyncio.timeout(timeout):
+                attempt = 0
                 while True:
+                    attempt += 1
+                    _LOGGER.debug("send 0x%02x, try %d, %d bytes to %d addresses", ftype, attempt, len(wire), len(addrs))
                     for addr in addrs:
                         self._transport.sendto(wire, addr)
                     done, _ = await asyncio.wait([future], timeout=resend)
@@ -197,6 +204,8 @@ class IotSession(asyncio.DatagramProtocol):
         if foreign:
             _LOGGER.debug("dropped frame 0x%02x for another session", frame.type)
             return
+        _LOGGER.debug("got 0x%02x%s, seq %d, %d bytes, magic 0x%02x, flags 0x%08x", frame.type,
+                      " ack" if frame.opt & iot.OPT_ACK else "", frame.seq, len(frame.body), frame.magic, frame.opt)
         if frame.needs_ack:
             self._transport.sendto(iot.build_ack(frame, self._key), addr)
         if frame.type == iot.FT_KICKOFF:
@@ -229,6 +238,7 @@ class IotSession(asyncio.DatagramProtocol):
                     call.on_routes(routes)
             elif frame.type == iot.FT_CALL_ERROR:
                 device_id, code = iot.parse_call_error(frame.body)
+                _LOGGER.debug("call status %d", code)
                 for call in list(self.calls.values()):
                     if call.device_id == device_id:
                         call.on_error(code)

@@ -1,6 +1,9 @@
 import asyncio
+import subprocess
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from test_controller import _Entry, _Hass, ctl
@@ -64,6 +67,25 @@ class DiscoverTest(unittest.TestCase):
 
     def test_rtsp_url_quotes_password(self):
         self.assertEqual(local.rtsp_url("10.0.0.5", "a@b/c d"), "rtsp://admin:a%40b%2Fc%20d@10.0.0.5:554/onvif1")
+
+
+class LiveTest(unittest.TestCase):
+    def test_keeps_video_without_first_keyframe(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, ffmpeg = Path(d, "in.ts"), Path(d, "ffmpeg")
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=10:d=10",
+                            "-f", "lavfi", "-i", "sine=d=10", "-c:v", "libx264", "-g", "50", "-bf", "0",
+                            "-bsf:v", "noise=drop=lt(n\\,10)", "-c:a", "aac", src], check=True)
+            ffmpeg.write_text('#!/bin/sh\nshift 9\nexec ffmpeg "$@"\n')
+            ffmpeg.chmod(0o755)
+
+            async def run():
+                return b"".join([c async for c in local.rtsp_ts(str(ffmpeg), str(src))])
+
+            out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,width", "-of", "csv=p=0", "-"],
+                                 input=asyncio.run(run()), capture_output=True, check=True).stdout.decode()
+        self.assertIn("h264,640", out)
+        self.assertIn("aac", out)
 
 
 class SourceTest(unittest.TestCase):

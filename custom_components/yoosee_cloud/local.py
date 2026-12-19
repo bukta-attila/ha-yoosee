@@ -63,7 +63,8 @@ async def _log_errors(stream: asyncio.StreamReader, url: str) -> None:
 async def rtsp_ts(ffmpeg: str, url: str) -> AsyncIterator[bytes]:
     proc = await asyncio.create_subprocess_exec(
         ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-rtsp_transport", "udp", "-timeout", "3000000",
-        "-analyzeduration", "500000", "-probesize", "32768", "-i", url, "-c:v", "copy", "-c:a", "aac",
+        "-analyzeduration", "500000", "-probesize", "32768", "-i", url,
+        "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-c:a", "aac",
         "-f", "mpegts", "pipe:1", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE)
     size = 0

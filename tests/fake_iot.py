@@ -16,8 +16,9 @@ IOT_DEVICE = 4300000001
 
 
 class FakeServer(asyncio.DatagramProtocol):
-    def __init__(self, token=TOKEN, kick=False, camera=None, error=0):
+    def __init__(self, token=TOKEN, kick=False, camera=None, error=0, foreign=False):
         self.token, self.kick, self.key, self.camera, self.error = token, kick, None, camera, error
+        self.foreign = foreign
         self.seen, self.heartbeat = [], asyncio.get_running_loop().create_future()
 
     def connection_made(self, transport):
@@ -64,7 +65,8 @@ class FakeServer(asyncio.DatagramProtocol):
             elif not self.heartbeat.done():
                 self.heartbeat.set_result(f.body)
         elif f.type == iot.FT_CALLING:
-            self.send(addr, f.magic, f.type, f.peer_id, f.seq, iot.OPT_SESSION | iot.OPT_ACK, struct.pack("<HHI", 0, 0, 0))
+            if not self.error:
+                self.send(addr, f.magic, f.type, f.peer_id, f.seq, iot.OPT_SESSION | iot.OPT_ACK, bytes(8))
             link, caller, called = struct.unpack_from("<IQQ", f.body, 4)
             if self.error:
                 self.send(addr, f.magic, iot.FT_CALL_ERROR, f.peer_id, 77, iot.OPT_SESSION | iot.OPT_NEED_ACK,
@@ -72,8 +74,9 @@ class FakeServer(asyncio.DatagramProtocol):
                 return
             self.camera.ring(self, link, f.body[0x60:0x68])
             relays = struct.pack("<QH", 0, 0) + struct.pack(">H", self.port) + bytes((127, 0, 0, 1))
-            self.send(addr, f.magic, iot.FT_CALL_ROUTES, f.peer_id, 78, iot.OPT_SESSION | iot.OPT_NEED_ACK,
-                      struct.pack("<HHIQQ", 0, 0, link, caller, called) + bytes(0x48) + b"\x01\0" + relays)
+            magic, peer, mode = (0x7F, 99, iot.OPT_STATIC) if self.foreign else (f.magic, f.peer_id, iot.OPT_SESSION)
+            self.send(addr, magic, iot.FT_CALL_ROUTES, peer, 78, mode | iot.OPT_NEED_ACK,
+                      struct.pack("<HHIQQ", 2, 0, link, caller, called) + bytes(0x48) + b"\x01\0" + relays)
         elif f.type == iot.FT_INNER:
             self.camera.hung_up = iot.parse_inner(f.body)
             self.camera.stop()
@@ -84,6 +87,7 @@ class FakeCamera:
         self.stream, self.wait_for_kick, self.reject, self.drop_every = stream, wait_for_kick, reject, drop_every
         self.hung_up = self.task = self.addr = None
         self.sent = self.metered = 0
+        self.held = b""
 
     def ring(self, server, link, mtp_key):
         self.server, self.link, self.key = server, link, RC5(mtp_key)
@@ -145,7 +149,13 @@ class FakeCamera:
                 for kind, body in data.feed(message):
                     self.started |= kind == iot_media.TLV_CONTROL
                     self.kicked |= kind == iot_media.TLV_AV and body == bytes(28)
-            if self.started and self.stream and (self.kicked or not self.wait_for_kick):
+            if self.started and self.wait_for_kick and not self.kicked and self.stream[:1]:
+                head, self.stream = self.stream[:28], self.stream[28:]
+                self.data.send(struct.pack("<BBH", iot_media.TLV_AV, 0, 32) + self.key.encrypt_ecb(head))
+                self.wait_for_kick, self.held, self.stream = False, self.stream, b""
+            if self.kicked and self.held:
+                self.stream, self.held = self.held, b""
+            if self.started and self.stream:
                 wire, self.stream = [self.stream[i:i + 1300] for i in range(0, len(self.stream), 1300)], b""
             while wire and len(self.data.snd_queue) < 64:
                 part = wire.pop(0)

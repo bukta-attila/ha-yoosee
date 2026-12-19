@@ -26,6 +26,7 @@ FT_CALL_ERROR = 0xA5
 FT_INIT_INFO = 0xA6
 FT_INNER = 0xB9
 
+OPT_COMPRESSED = 1
 OPT_STATIC = 1 << 16
 OPT_SESSION = 2 << 16
 OPT_NEED_ACK = 1 << 18
@@ -47,10 +48,10 @@ APP_VERSION = 0x002E062F
 INIT_CAPS = 0x28100000
 INIT_TAIL = bytes.fromhex("010000008008")
 NAT_UNKNOWN = 4
-CALL_FLAGS = 0x4581
+CALL_FLAGS = 0x0581
 CALL_LIVE = 1
 INNER_HANGUP = 0
-INNER_ENDINGS = (0, 2, 3, 4)
+INNER_ENDINGS = (0, 2, 3, 4, 9)
 HANGUP_CODE = 0x4E22
 RELAY_TCP = 4
 RELAY_MAX = 16
@@ -96,6 +97,9 @@ class CallRoutes:
     link_id: int
     lan: tuple[str, int]
     relays: tuple[tuple[str, int], ...]
+    flags: int
+    udp: int
+    tcp: int
 
 
 def is_iot_device(device_id: int) -> bool:
@@ -161,6 +165,8 @@ def decode(wire: bytes, session_key: RC5 | None = None) -> Frame:
     peer_id, seq, ref, opt = struct.unpack_from("<QIII", f, 4)
     if not opt & OPT_RESP and ref != _checksum(f):
         raise ValueError("IoTVideo frame checksum mismatch")
+    if opt & OPT_COMPRESSED:
+        raise ValueError("compressed IoTVideo frame")
     return Frame(f[0], f[1], peer_id, seq, ref, opt, bytes(f[HEADER_LEN:]))
 
 
@@ -282,15 +288,16 @@ def build_calling(session_id: int, key: RC5, seq: int, *, link_id: int, tid: int
 
 def parse_call_routes(body: bytes) -> CallRoutes:
     count = min(body[0x60], RELAY_MAX)
-    if body[0] & 2 or len(body) < 0x62 + 16 * count:
+    if len(body) < 0x62 + 16 * count:
         raise ValueError("unsupported IoTVideo route list")
-    relays = []
+    relays, tcp = [], 0
     for o in range(0x62, 0x62 + 16 * count, 16):
         flags, little = struct.unpack_from("<HH", body, o + 8)
+        tcp += bool(flags & RELAY_TCP)
         ports = (little,) if flags & RELAY_TCP else (struct.unpack_from(">H", body, o + 10)[0], little)
         relays += [(_ip(body, o + 12), port) for port in ports if port]
     return CallRoutes(struct.unpack_from("<I", body, 4)[0], (_ip(body, 0x4C), struct.unpack_from("<H", body, 0x42)[0]),
-                      tuple(dict.fromkeys(relays)))
+                      tuple(dict.fromkeys(relays)), body[0], count - tcp, tcp)
 
 
 def parse_call_error(body: bytes) -> tuple[int, int]:
@@ -303,7 +310,8 @@ def build_hangup(session_id: int, key: RC5, seq: int, *, link_id: int, tid: int,
     return _seal(_plain(MAGIC_SESSION, FT_INNER, session_id, seq, OPT_SESSION | OPT_NEED_ACK | _salt(rand), body), key)
 
 
-def parse_inner(body: bytes) -> tuple[int, int] | None:
+def parse_inner(body: bytes) -> tuple[int, int, int] | None:
     if not body[0] & 1:
         return None
-    return body[0x1C], struct.unpack_from("<I", body, 0x20)[0]
+    link_id, _, code = struct.unpack_from("<3I", body, 0x20)
+    return body[0x1C], link_id, code

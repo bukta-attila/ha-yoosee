@@ -30,7 +30,7 @@ INIT = bytes.fromhex(
 HEART = bytes.fromhex(
     "7ea03000a1004943e88795ec9c3807200ef47e4534120a00e9d6e438c70835a36730b028faeb00ea9ae715acfa075c06")
 CALLING = bytes.fromhex(
-    "7ea4b100a75ae42496d001069a62aa4770a3eaaf080a0600d62fb71e34d01edcd17aa772ec3b0836a9e13184474898d7beae"
+    "7ea4b100d14d8441c6d8ab3eec75ca2220ab4097080a0600915fc08263dc482bd17aa772ec3b0836a9e13184474898d7beae"
     "4bdaad9f0b12f47eb683fe95133b6c54bcd15ba53cbdf47eb683fe95133bf47eb683fe95133bf47eb683fe95133bf47eb683"
     "fe95133bf47eb683fe95133bf47eb683fe95133b7ef95e87d5b0afb39a6f42f9e01b36020e745908efb2e0b07b782018dc81"
     "8102f47eb683fe95133bac8ce99f11f155e9252c474bb9a183e902")
@@ -172,10 +172,10 @@ class MediaTest(unittest.TestCase):
     def test_route_list_keeps_both_udp_port_orders(self):
         entry = bytes(8) + struct.pack("<HH", 0, 0x1234) + bytes((192, 0, 2, 1))
         tcp = bytes(8) + struct.pack("<HH", 4, 443) + bytes((192, 0, 2, 2))
-        body = bytearray(struct.pack("<HHI", 0, 0, 7) + bytes(0x58) + b"\x02\0" + entry + tcp)
+        body = bytearray(struct.pack("<HHI", 2, 0, 7) + bytes(0x58) + b"\x02\0" + entry + tcp)
         body[0x42:0x44], body[0x4C:0x50] = struct.pack("<H", 5000), bytes((192, 0, 2, 9))
         self.assertEqual(iot.parse_call_routes(bytes(body)), iot.CallRoutes(
-            7, ("192.0.2.9", 5000), (("192.0.2.1", 0x3412), ("192.0.2.1", 0x1234), ("192.0.2.2", 443))))
+            7, ("192.0.2.9", 5000), (("192.0.2.1", 0x3412), ("192.0.2.1", 0x1234), ("192.0.2.2", 443)), 2, 1, 1))
 
 
 class CallTest(SessionTest):
@@ -196,7 +196,7 @@ class CallTest(SessionTest):
         finally:
             await call.close()
         await asyncio.sleep(0.05)
-        self.assertEqual(camera.hung_up, (0, call.link_id))
+        self.assertEqual(camera.hung_up, (0, call.link_id, iot.HANGUP_CODE))
         self.assertEqual(session.calls, {})
         return items
 
@@ -215,6 +215,17 @@ class CallTest(SessionTest):
     async def test_camera_that_needs_the_extra_start_frame(self):
         with unittest.mock.patch.object(iot_call, "KICK_AFTER_S", 0.5):
             self.check_items(await self.watch(FakeCamera(v1_stream(), wait_for_kick=True)))
+
+    async def test_routes_sent_without_the_session(self):
+        self.check_items(await self.watch(FakeCamera(v1_stream()), foreign=True))
+
+    async def test_unreadable_stream_ends_with_a_reason(self):
+        noise = FakeCamera(iot_media.V1_MAGIC + b"\xee" * 3_000_000)
+        with (unittest.mock.patch.object(iot_call, "IDLE_TIMEOUT_S", 1.5),
+              self.assertLogs("gwell.iot_call", "DEBUG") as logs,
+              self.assertRaisesRegex(IotError, "sent no picture")):
+            await self.watch(noise)
+        self.assertIn("call ended while waiting for the picture", logs.output[-1])
 
     async def test_refusal_is_reported(self):
         with self.assertRaisesRegex(IotError, "reason 7"):

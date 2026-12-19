@@ -25,7 +25,7 @@ FAST_METERS = 4
 METER_FAST_S = 0.1
 METER_SLOW_S = 0.3
 METER_LIVE_S = 2.0
-KICK_AFTER_S = 3.0
+KICK_AFTER_S = 2.0
 IDLE_TIMEOUT_S = 15.0
 QUEUE_RECORDS = 512
 PENDING_CODES = (0, 8050)
@@ -60,23 +60,42 @@ class IotCall:
         self._av: asyncio.Queue[bytes] = asyncio.Queue()
         self._candidates: list[tuple[tuple[str, int], bool]] = []
         self._round = 0
+        self._step = "calling"
+        self._mtp_kinds: set[int] = set()
+        self._camera_started = False
+        self._received = 0
+        self._parser = iot_media.MediaParser()
         self._tasks: list[asyncio.Task] = []
 
     async def open(self) -> None:
         self._session.calls[self.link_id] = self
-        await self._session.call(link_id=self.link_id, device_id=self.device_id, mtp_key=self._mtp_key,
-                                 stream_id=self._stream_id, param=self._param)
-        _LOGGER.debug("call accepted by the server")
+        device = next((d for d in self._session.devices if d.device_id == self.device_id), None)
+        _LOGGER.debug("calling: %s", f"online {device.online}, status {device.status}, same server "
+                      f"{device.srv_id == self._session.srv_id}" if device else "camera is not in the server's list")
+        request = asyncio.create_task(self._session.call(
+            link_id=self.link_id, device_id=self.device_id, mtp_key=self._mtp_key, stream_id=self._stream_id,
+            param=self._param))
+        try:
+            await asyncio.wait([request, self._failed], return_when=asyncio.FIRST_COMPLETED)
+            self._check()
+            await request
+        finally:
+            request.cancel()
+        self._step = "waiting for routes"
         routes = await self._wait(self._routes, ROUTES_TIMEOUT_S, "server sent no route to the camera")
-        _LOGGER.debug("routes: lan %s, %d relay addresses", bool(routes.lan[1]), len(routes.relays))
+        _LOGGER.debug("routes: lan %s, relays %d udp %d tcp, flags 0x%02x", bool(routes.lan[1]), routes.udp, routes.tcp,
+                      routes.flags)
         self._candidates = [(addr, True) for addr in routes.relays]
         if routes.lan[1] and routes.lan[0] != "0.0.0.0":
             self._candidates.insert(0, (routes.lan, False))
         if not self._candidates:
             raise IotError("server offered no route to the camera")
+        self._step = "looking for a path"
         self._tasks = [asyncio.create_task(self._meter_loop()), asyncio.create_task(self._kcp_loop())]
-        _, relayed = await self._wait(self._path, PATH_TIMEOUT_S, "no route to the camera answered")
-        _LOGGER.debug("connected over %s in round %d", "relay" if relayed else "lan", self._round)
+        path = await self._wait(self._path, PATH_TIMEOUT_S, "no route to the camera answered")
+        _LOGGER.debug("connected over %s in round %d", f"relay address {self._candidates.index(path)}" if path[1] else "lan",
+                      self._round)
+        self._step = "requesting live view"
         async with asyncio.timeout(ACCEPT_TIMEOUT_S) as limit:
             try:
                 while not self._accepted.done():
@@ -89,35 +108,43 @@ class IotCall:
                     raise IotError("camera did not answer the live view request") from None
                 raise
         self._data.send(iot_media.build_control(self._stream_id, iot_media.CMD_START, self._param))
-        _LOGGER.debug("live view accepted")
+        self._step = "waiting for the picture"
 
     async def units(self) -> AsyncIterator[VideoUnit | AudioUnit]:
-        parser = iot_media.MediaParser()
+        parser = self._parser
         audio = None
         kicked = False
         last = time.monotonic()
         while True:
+            self._check()
+            idle = time.monotonic() - last
+            if idle > IDLE_TIMEOUT_S:
+                raise IotError("camera sent no picture" if self._step != "streaming" else "camera stopped sending the picture")
+            if self._step != "streaming" and not kicked and idle > KICK_AFTER_S:
+                kicked = True
+                _LOGGER.debug("no picture yet, sending the extra start frame")
+                self._data.send(iot_media.build_kick(self._key))
             try:
-                data = await asyncio.wait_for(self._av.get(), 1)
+                data = await asyncio.wait_for(self._av.get(), 0.5)
             except TimeoutError:
-                self._check()
-                idle = time.monotonic() - last
-                if idle > IDLE_TIMEOUT_S:
-                    raise IotError("camera stopped sending the picture" if parser.version else "camera sent no picture") from None
-                if not parser.version and not kicked and idle > KICK_AFTER_S:
-                    kicked = True
-                    _LOGGER.debug("no data yet, sending the extra start frame")
-                    self._data.send(iot_media.build_kick(self._key))
                 continue
-            last = time.monotonic()
+            if not self._received:
+                _LOGGER.debug("first data: %d bytes, %s", len(data), data[:16].hex())
+            self._received += len(data)
             for item in parser.feed(data):
                 if isinstance(item, iot_media.StreamFormat):
                     audio = item.audio
                     _LOGGER.debug("stream v%d: video %s, audio %s, %s", parser.version, item.video, audio, item.detail)
                 elif not isinstance(item, AudioUnit) or audio == "amr":
+                    if isinstance(item, VideoUnit):
+                        last = time.monotonic()
+                        self._step = "streaming"
                     yield item
 
     async def close(self) -> None:
+        _LOGGER.debug("call ended while %s: mtp %s, control acked %d, camera start %s, %d bytes, %d skipped", self._step,
+                      sorted(map(hex, self._mtp_kinds)), self._control.snd_una, self._camera_started, self._received,
+                      self._parser.skipped)
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -185,13 +212,15 @@ class IotCall:
     def on_mtp(self, data: bytes, addr: tuple[str, int]) -> None:
         kind, payload = iot_media.parse_mtp(data)
         relayed = bool(kind & 0x60)
+        self._mtp_kinds.add(kind)
         if not kind & iot_media.MTP_CONTROL:
             self._control.input(payload)
             self._data.input(payload)
             self._drain()
         elif payload[1] == iot_media.METER_REQUEST:
             self._send_mtp(iot_media.meter_ack(payload), iot_media.MTP_CONTROL, addr, relayed)
-        elif payload[1] == iot_media.METER_ACK and not self._path.done() and (addr, relayed) in self._candidates:
+        elif payload[1] == iot_media.METER_ACK and not self._path.done() and (
+                not relayed or (addr, True) in self._candidates):
             self._path.set_result((addr, relayed))
 
     def _drain(self) -> None:
@@ -211,7 +240,9 @@ class IotCall:
                 stream_id, command, reason = struct.unpack_from("<3I", body)
                 if stream_id != self._stream_id:
                     continue
-                if command == iot_media.CMD_ACCEPT and not self._accepted.done():
+                if command == iot_media.CMD_START:
+                    self._camera_started = True
+                elif command == iot_media.CMD_ACCEPT and not self._accepted.done():
                     self._accepted.set_result(None)
                 elif command == iot_media.CMD_REJECT:
                     self.fail(IotError(f"camera refused the live view (reason {reason})"))

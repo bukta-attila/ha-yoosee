@@ -142,10 +142,11 @@ async def ws_stop(hass, connection, msg):
     connection.send_result(msg["id"], {})
 
 
-@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/note", vol.Required("text"): vol.All(str, vol.Length(max=500))})
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/note", vol.Required("text"): vol.All(str, vol.Length(max=500)), **_TARGET})
 @callback
 def ws_note(hass, connection, msg):
-    _LOGGER.debug("browser: %s", msg["text"])
+    c = _ctrl(hass, msg.get("entry_id"), msg["device_id"]) if "device_id" in msg else None
+    _LOGGER.debug("browser: %s%s", f"{c.dev_id} " if c else "", msg["text"])
     connection.send_result(msg["id"])
 
 

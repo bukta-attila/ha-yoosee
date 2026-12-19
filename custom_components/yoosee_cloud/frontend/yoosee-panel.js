@@ -575,11 +575,9 @@ class YooseePanel extends HTMLElement {
   segAt(x) {
     const segs = this.D[this.day]?.segs || [];
     if (!segs.length) return null;
-    const inside = segs.find(s => x >= s[0] && x < s[1]);
-    if (inside) return x;
-    let best = segs[0][0], bd = Infinity;
-    for (const s of segs) for (const e of [s[0], Math.max(s[0], s[1] - 1)]) { const d = Math.abs(e - x); if (d < bd) { bd = d; best = e; } }
-    return best;
+    if (segs.some(s => x >= s[0] && x < s[1])) return x;
+    const next = segs.find(s => s[0] >= x), last = segs[segs.length - 1];
+    return next ? next[0] : Math.max(last[0], last[1] - 1);
   }
 
   zPick(x) { const tt = this.segAt(x); if (tt == null) return; this.zGo(tt); this.play(tt, this.day); }

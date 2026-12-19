@@ -15,6 +15,8 @@ from .crypto import RC5
 from .iot_media import MTP_MAGIC, mtp_link
 
 _LOGGER = logging.getLogger(__name__)
+_NAMES = {v: k[3:].lower() for k, v in vars(iot).items() if k.startswith("FT_")}
+_NAMES.update({t + 1: _NAMES[t] + "_resp" for t in (iot.FT_DETECT, iot.FT_CERTIFY, iot.FT_LIST, iot.FT_HEARTBEAT, iot.FT_INIT_INFO)})
 
 RESEND_S = 0.6
 LIST_TIMEOUT_S = 5.0
@@ -164,7 +166,8 @@ class IotSession(asyncio.DatagramProtocol):
                 attempt = 0
                 while True:
                     attempt += 1
-                    _LOGGER.debug("send 0x%02x, try %d, %d bytes to %d addresses", ftype, attempt, len(wire), len(addrs))
+                    _LOGGER.debug("send 0x%02x %s, try %d, %d bytes to %d addresses", ftype, _NAMES[ftype], attempt, len(wire),
+                                  len(addrs))
                     for addr in addrs:
                         self._transport.sendto(wire, addr)
                     done, _ = await asyncio.wait([future], timeout=resend)
@@ -204,8 +207,8 @@ class IotSession(asyncio.DatagramProtocol):
         if foreign:
             _LOGGER.debug("dropped frame 0x%02x for another session", frame.type)
             return
-        _LOGGER.debug("got 0x%02x%s, seq %d, %d bytes, magic 0x%02x, flags 0x%08x", frame.type,
-                      " ack" if frame.opt & iot.OPT_ACK else "", frame.seq, len(frame.body), frame.magic, frame.opt)
+        _LOGGER.debug("got 0x%02x %s%s, seq %d, %d bytes, magic 0x%02x, flags 0x%08x", frame.type,
+                      _NAMES.get(frame.type, ""), " ack" if frame.opt & iot.OPT_ACK else "", frame.seq, len(frame.body), frame.magic, frame.opt)
         if frame.needs_ack:
             self._transport.sendto(iot.build_ack(frame, self._key), addr)
         if frame.type == iot.FT_KICKOFF:

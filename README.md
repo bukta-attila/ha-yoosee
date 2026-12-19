@@ -17,10 +17,11 @@ It speaks the same cloud and local protocols as the Yoosee mobile app, so you do
 
 - Live view (snapshot, HLS, WebRTC) with audio
 - SD card playback with a draggable 24-hour timeline
+- Save up to 30 minutes of a recording as MP4
 - One account, each camera as its own device and sub-entry
 - Local RTSP when the camera is reachable on the LAN, cloud otherwise
-- Save up to 30 minutes of a recording as MP4
 - Sidebar panel for live view, playback and clips
+- Experimental: live view for newer cameras with an ID above 4294967296, H.264 only, no playback yet
 
 ## Planned
 
@@ -31,8 +32,6 @@ It speaks the same cloud and local protocols as the Yoosee mobile app, so you do
 ## Contributing
 
 Contributions are welcome. If anything is missing or broken, open an [issue](https://github.com/bukta-attila/ha-yoosee/issues) and let me know what happened.
-
-If a camera does not work, open the Yoosee panel in the sidebar, pick the camera, try it once more, press **Download debug log** at the bottom and attach the file to the issue. It holds the latest detailed events of this integration only. Passwords, tokens, camera IDs, names and IP addresses are removed.
 
 ## Install
 
@@ -54,6 +53,14 @@ Copy `custom_components/yoosee_cloud` into your `config/custom_components` folde
 3. Pick the cameras to add.
 
 Each camera is a sub-entry with its own settings (gear icon): live source (automatic, local only, cloud only), an optional RTSP password, and an optional external live-view entity. Factory app keys ship with the integration and can be overridden in the account options.
+
+## Troubleshooting
+
+1. Repeat what failed, for example open the camera in the Yoosee panel.
+2. Open Settings, Devices and Services, Yoosee. Open the three-dot menu of the account and choose **Download diagnostics**.
+3. Attach the file to an [issue](https://github.com/bukta-attila/ha-yoosee/issues).
+
+The file holds the state of your cameras and the latest events of this integration since Home Assistant started, including the panel in your browser. Passwords, tokens, camera IDs, names and IP addresses are removed. Home Assistant adds its own system details and the list of your custom integrations.
 
 ## Without the sidebar panel
 

@@ -97,10 +97,11 @@ class Account:
                 except OSError as e:
                     _LOGGER.debug("discovery failed: %s", e)
                     found = {}
+                if self._addr_at is None or self._addrs.get(dev_id) != found.get(dev_id):
+                    _LOGGER.debug("local network: %d cameras answered, this one %s", len(found), dev_id in found)
                 self._addrs.pop(dev_id, None)
                 self._addrs.update(found)
                 self._addr_at = time.monotonic()
-                _LOGGER.debug("local network: %d cameras answered, this one %s", len(found), dev_id in found)
             return self._addrs.get(dev_id)
 
     async def _iot_sign_in(self) -> IotSession:
@@ -294,6 +295,7 @@ class Controller:
         c = await self._client()
         days = sorted(set(await c.day_list(dt_util.now().date(), DAYLIST_SEARCH_DAYS)))
         self._cache["days"] = (time.monotonic(), days)
+        _LOGGER.debug("recordings on %d days", len(days))
         return days
 
     async def recordings(self, day: date) -> list[gute.Recording]:
@@ -304,6 +306,7 @@ class Controller:
         c = await self._client()
         recs = sorted(await c.record_list(day), key=lambda r: r.start)
         self._cache[key] = (time.monotonic(), recs)
+        _LOGGER.debug("%d recordings on %s", len(recs), day)
         return recs
 
     async def stop_stream(self, old: asyncio.Task | None = None) -> None:
@@ -362,6 +365,7 @@ class Controller:
         job = export.Export(secrets.token_hex(8), start, sum(p[2] for p in parts),
                             Path(self.hass.config.path(f".{DOMAIN}")) / str(self.dev_id), parts)
         self.job = job
+        _LOGGER.debug("export %s from %s, %d s in %d parts", job.id, start, job.seconds, len(parts))
         job.task = self.entry.async_create_background_task(self.hass, self._export(job), "yoosee export")
         return job
 
@@ -382,6 +386,7 @@ class Controller:
             await export.join(self.ffmpeg, files, job.file)
             job.size = (await asyncio.to_thread(job.file.stat)).st_size
             job.done, job.state = job.seconds, "done"
+            _LOGGER.debug("export %s done, %d bytes", job.id, job.size)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -401,6 +406,7 @@ class Controller:
         job, self.job = self.job, None
         if job is None:
             return
+        _LOGGER.debug("export %s removed while %s", job.id, job.state)
         if job.task and not job.task.done():
             job.task.cancel()
             await asyncio.wait([job.task], timeout=10)

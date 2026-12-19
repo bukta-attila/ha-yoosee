@@ -28,8 +28,6 @@
   "play_err": "Nem sikerült lejátszani a felvételt",
   "snap_err": "Nem sikerült a pillanatkép",
   "snap_ok": "Pillanatkép mentve",
-  "debug_get": "Debug napló letöltése",
-  "debug_err": "A debug napló nem készült el",
   "save_clip": "Szakasz mentése",
   "clip_start": "Kezdet",
   "clip_end": "Vége",

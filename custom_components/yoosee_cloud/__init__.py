@@ -12,7 +12,7 @@ from .api import ExportView, LiveView, StreamView, async_register_ws
 from .const import (CONF_DEVICE_ID, CONF_DEVICES, CONF_LIVE, CONF_RTSP_PASSWORD, CONF_SIDEBAR, CONF_SOURCE, DOMAIN,
                     ENTRY_VERSION, PANEL_ELEMENT, PANEL_URL, PANEL_VERSION, SOURCE_AUTO, STATIC_URL, SUBENTRY_CAMERA)
 from .controller import Account, camera_subentries
-from .debug import start_recording
+from .diagnostics import start_recording
 
 _FRONTEND = Path(__file__).parent / "frontend"
 PLATFORMS = ["camera"]

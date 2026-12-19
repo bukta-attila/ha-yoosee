@@ -13,6 +13,7 @@ from . import cloud, gute, kcp, mtp, relay
 from .crypto import entry_pwd, gw_encode_password
 
 _LOGGER = logging.getLogger(__name__)
+_NAMES = {v: k[3:].lower() for k, v in vars(cloud).items() if k.startswith("ST_")}
 
 RETRY_S = 1.0
 MESG_TIMEOUT_S = 8.0
@@ -226,7 +227,7 @@ class GwellClient:
                 self.sendto(frame, self.server)
                 return None
             for attempt in range(tries):
-                _LOGGER.debug("send 0x%02x, try %d, %d bytes", sub, attempt + 1, len(frame))
+                _LOGGER.debug("send 0x%02x %s, try %d, %d bytes", sub, _NAMES.get(sub, ""), attempt + 1, len(frame))
                 self.sendto(frame, self.server)
                 waits = [f for f in (ack_f, resp_f) if f and not f.done()]
                 if not waits:
@@ -288,7 +289,8 @@ class GwellClient:
         except ValueError:
             _LOGGER.debug("undecodable gute frame 0x%02x", data[1])
             return
-        _LOGGER.debug("got 0x%02x%s, %d bytes, flags 0x%08x", f.subtype, " ack" if f.is_ack else "", len(f.body), f.flags)
+        _LOGGER.debug("got 0x%02x %s%s, %d bytes, flags 0x%08x", f.subtype, _NAMES.get(f.subtype, ""),
+                      " ack" if f.is_ack else "", len(f.body), f.flags)
         if self.codec.needs_ack(f):
             self.sendto(self.codec.ack(f), addr)
         if f.is_ack:
@@ -411,12 +413,14 @@ class MediaSession:
         self.last_rx = time.monotonic()
 
     async def start(self) -> None:
+        _LOGGER.debug("calling the camera, direct address and %d relays", len(self.relays))
         self._spawn(self._ping_loop())
         self._spawn(self._kcp_loop())
         try:
             await asyncio.wait_for(self._ready.wait(), PUNCH_TIMEOUT_S)
         except asyncio.TimeoutError as e:
             raise GwellError("no path to the camera") from e
+        _LOGGER.debug("connected %s", "directly" if self.direct_ok else "over a relay")
 
     def _spawn(self, coro) -> None:
         t = asyncio.ensure_future(coro)

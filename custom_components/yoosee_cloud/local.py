@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import AsyncIterator
 from urllib.parse import quote
 
@@ -9,6 +10,8 @@ from .const import DISCOVERY_PORT, DISCOVERY_TIMEOUT_S, RTSP_PORT
 
 _LOGGER = logging.getLogger(__name__)
 
+LOGGED_ERRORS = 20
+ERROR = re.compile(r"error|fail|could not|invalid|missing|timed out|refused|unauthorized|denied|not found|consider", re.I)
 PROBE = b"\x01\x00\x00\x00"
 REPLY = b"\x02\x00\x00\x00"
 
@@ -48,13 +51,23 @@ def rtsp_url(host: str, password: str) -> str:
     return f"rtsp://admin:{quote(password, safe='')}@{host}:{RTSP_PORT}/onvif1"
 
 
+async def _log_errors(stream: asyncio.StreamReader, url: str) -> None:
+    shown = 0
+    while line := await stream.readline():
+        text = line.decode(errors="replace").replace(url, "<rtsp url>").strip()
+        if shown < LOGGED_ERRORS and (text.startswith("Stream #") or ERROR.search(text)):
+            shown += 1
+            _LOGGER.debug("ffmpeg: %s", text)
+
+
 async def rtsp_ts(ffmpeg: str, url: str) -> AsyncIterator[bytes]:
     proc = await asyncio.create_subprocess_exec(
-        ffmpeg, "-nostdin", "-loglevel", "error", "-rtsp_transport", "udp", "-timeout", "3000000",
+        ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-rtsp_transport", "udp", "-timeout", "3000000",
         "-analyzeduration", "500000", "-probesize", "32768", "-i", url, "-c:v", "copy", "-c:a", "aac",
         "-f", "mpegts", "pipe:1", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL)
+        stderr=asyncio.subprocess.PIPE)
     size = 0
+    errors = asyncio.create_task(_log_errors(proc.stderr, url))
     try:
         while chunk := await proc.stdout.read(65536):
             size += len(chunk)
@@ -62,6 +75,7 @@ async def rtsp_ts(ffmpeg: str, url: str) -> AsyncIterator[bytes]:
     finally:
         if proc.returncode is None:
             proc.kill()
+        await errors
         _LOGGER.debug("local RTSP ended with code %s after %d bytes", await proc.wait(), size)
 
 
@@ -69,13 +83,16 @@ async def jpeg(ffmpeg: str, source: list[str], data: bytes | None = None) -> byt
     proc = await asyncio.create_subprocess_exec(
         ffmpeg, "-hide_banner", "-loglevel", "error", *source, "-frames:v", "1", "-f", "image2", "-c:v", "mjpeg",
         "pipe:1", stdin=asyncio.subprocess.PIPE if data else asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(data), 10)
+        out, errors = await asyncio.wait_for(proc.communicate(data), 10)
     except TimeoutError:
         proc.kill()
         await proc.wait()
+        _LOGGER.debug("snapshot timed out")
         return None
+    if not out:
+        _LOGGER.debug("snapshot failed: %s", errors.decode(errors="replace").replace(source[-1], "<source>").strip()[-500:])
     return out or None
 
 

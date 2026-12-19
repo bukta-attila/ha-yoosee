@@ -28,8 +28,6 @@
   "play_err": "Could not play the recording",
   "snap_err": "Snapshot failed",
   "snap_ok": "Snapshot saved",
-  "debug_get": "Download debug log",
-  "debug_err": "Could not create the debug log",
   "save_clip": "Save clip",
   "clip_start": "Start",
   "clip_end": "End",

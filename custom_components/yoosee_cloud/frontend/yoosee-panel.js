@@ -82,13 +82,8 @@ ha-icon{--mdc-icon-size:22px;display:flex}
 .seek button:active{transform:scale(.94)}
 .seek ha-icon{--mdc-icon-size:20px}
 .hint{font-size:13px;color:var(--mu);text-align:center;margin:0}
-.hint:empty,.dbg[hidden]{display:none}
-.dbg{display:grid;place-items:center;align-self:flex-end;width:40px;height:40px;border-radius:50%;background:var(--sf);color:var(--fg);transition:color .3s,transform .2s}
-.dbg:active{transform:scale(.9)}
-.dbg ha-icon{grid-area:1/1;--mdc-icon-size:20px;transition:transform .35s cubic-bezier(.34,1.56,.64,1),opacity .2s}
-.dbg ha-icon+ha-icon,.dbg.ok ha-icon{transform:scale(.3) rotate(-45deg);opacity:0}
-.dbg.ok{color:var(--success-color,#43a047)}
-.dbg.ok ha-icon+ha-icon{transform:none;opacity:1}
+.hint:empty{display:none}
+
 .shade.dcal{background:transparent;display:block;animation:fd .15s}
 .dcalbox{position:fixed;width:320px;max-width:calc(100vw - 24px);max-height:76vh;overflow:auto;background:var(--sh);border-radius:16px;padding:14px 16px;display:flex;flex-direction:column;gap:12px;box-shadow:0 12px 44px rgba(0,0,0,.5);animation:pop .16s ease}
 @keyframes pop{from{opacity:0;transform:scale(.96)}}
@@ -155,8 +150,17 @@ ha-icon{--mdc-icon-size:22px;display:flex}
 .xinfo span{font-size:13px;color:var(--mu)}
 .xbar .xc.done .xgo{margin-left:0}
 .xbar .xc.done .xinfo{margin-right:auto}
+.xbar{container-type:inline-size}
+@container (max-width:560px){
+.xbar .xc{display:grid;grid-template-columns:1fr 1fr}
+.xbar .xc.run{display:flex}
+.xbar .xc.done{grid-template-columns:auto 1fr auto auto}
+.xbar .xc>.xl,.xbar .xc>.xgo{grid-column:1/-1;margin-left:0}
+.xbar .xl button{flex:1}
+.xbar .xinfo{flex-direction:column;gap:2px}
+.xbar .xinfo b{white-space:normal}
+}
 @media (max-width:600px){.wrap{padding-top:0}.stage{margin:0 -16px;border-radius:0}}
-@media (max-width:600px),(pointer:coarse){.dbg{position:fixed;right:calc(16px + var(--safe-area-inset-right,0px));bottom:calc(16px + var(--safe-area-inset-bottom,0px));z-index:2}.wrap{padding-bottom:calc(72px + var(--safe-area-inset-bottom,0px))}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 `;
 
@@ -172,6 +176,11 @@ class YooseePanel extends HTMLElement {
 
   t(k) { return this.L?.[k] ?? k; }
   ws(msg) { return this._hass.callWS({ ...msg, entry_id: this.c.entry_id, device_id: this.c.device_id }); }
+
+  note(...a) {
+    const s = a.map(x => x?.message || x?.code || x).join(' ').slice(0, 400);
+    this._hass.callWS({ type: 'yoosee_cloud/note', text: s }).catch(() => { });
+  }
 
   async lang() {
     const l = (this._hass.locale?.language || this._hass.language || 'en').toLowerCase(), v = new URL(import.meta.url).search;
@@ -193,12 +202,10 @@ class YooseePanel extends HTMLElement {
         <div class="zt"><div class="zq"><div class="zw"><i class="zp"></i><div class="zs"><div class="rrbox"></div><div class="zk"></div><div class="xsel" hidden><i class="xf"></i><b class="xh a" data-h="a"></b><b class="xh b" data-h="b"></b></div></div><i class="zp"></i></div></div><i class="zc"></i><span class="zl"></span></div>
         <div class="xbar" hidden><div class="xc"></div></div>
         <div class="seek"><button data-a="seek:-10" aria-label="${t('seek_back')}">${icon('rewind-10')}</button><button class="z" data-a="zoom:-1" aria-label="${t('zoom_out')}">${icon('magnify-minus-outline')}</button><button class="z" data-a="zoom:1" aria-label="${t('zoom_in')}">${icon('magnify-plus-outline')}</button><button data-a="seek:10" aria-label="${t('seek_fwd')}">${icon('fast-forward-10')}</button></div>
-        <p class="hint"></p><div class="calin"></div>
-        <button class="dbg" data-a="dbg" title="${t('debug_get')}" aria-label="${t('debug_get')}" hidden>${icon('bug-outline')}${icon('check')}</button></div></div></div>
+        <p class="hint"></p><div class="calin"></div></div></div></div>
       <div class="xs" hidden><div class="xg"><i></i></div><div class="xc"></div></div><div class="sh"></div><div class="toast" hidden></div></div>`;
     const $ = s => r.querySelector(s);
     Object.assign(this, { scr: $('.scr'), h1: $('h1'), csel: $('select'), stage: $('.stage'), post: $('.post'), box: $('.box'), lv: $('.lv'), rv: $('.rv'), ov: $('.ov'), rest: $('.rest'), sh: $('.sh'), tst: $('.toast'), cbar: $('.cbar'), daybtn: $('.daybtn'), zt: $('.zt'), zq: $('.zq'), zw: $('.zw'), zs: $('.zs'), rrbox: $('.rrbox'), zk: $('.zk'), zl: $('.zl'), hintEl: $('.hint'), calin: $('.calin'), app: $('.app'), xsel: $('.xsel'), xf: $('.xf'), xbar: $('.xbar'), xs: $('.xs') });
-    $('.dbg').hidden = !this._hass.user?.is_admin;
     this.zIn = r.querySelector('[data-a="zoom:1"]');
     this.zOut = r.querySelector('[data-a="zoom:-1"]');
     this.Z = { w: 0, prog: null, f: false, u: false, raf: null, pn: null, t0: null, m: null, kr: null, c: null, st: null };
@@ -211,7 +218,8 @@ class YooseePanel extends HTMLElement {
     r.addEventListener('click', e => this.click(e));
     this.stage.addEventListener('pointerdown', () => this.wake());
     this.csel.addEventListener('change', () => this.use(this.cams[+this.csel.value]));
-    this.lv.addEventListener('playing', () => { clearTimeout(this.lto); if (!this.liveOk) { this.liveOk = true; this.tries = 0; this.render(); } });
+    this.lv.addEventListener('resize', () => { if (this.lv.videoWidth) this.note('live picture', `${this.lv.videoWidth}x${this.lv.videoHeight}`); });
+    this.lv.addEventListener('playing', () => { clearTimeout(this.lto); if (!this.liveOk) { this.note('live playing'); this.lto = setTimeout(() => { if (!this.lv.videoWidth) this.note('live view failed: sound only, no picture'); }, 5000); this.liveOk = true; this.tries = 0; this.render(); } });
     const rv = this.rv;
     rv.addEventListener('timeupdate', () => { const p = this.rec; if (!p || p.load) return; p.t = p.b + rv.currentTime; const tm = this.ov.querySelector('.chp.tm'); if (tm) tm.textContent = this.tm(p); });
     rv.addEventListener('waiting', () => { const p = this.rec; if (p && !p.load && !p.done) { p.wait = true; this.render(); } });
@@ -225,6 +233,7 @@ class YooseePanel extends HTMLElement {
     this.csel.replaceChildren(...this.cams.map((c, i) => new Option(c.name, i)));
     this.csel.hidden = this.cams.length < 2;
     this.h1.hidden = !this.csel.hidden;
+    this.note('panel opened', innerWidth + 'x' + innerHeight, navigator.userAgent);
     this.use(this.cams[0]);
   }
 
@@ -260,7 +269,7 @@ class YooseePanel extends HTMLElement {
     this.dl[day] = true;
     try {
       D.segs = (await this.ws({ type: 'yoosee_cloud/recordings', date: day })).segs.map(s => { const a = sec(s[0]), b = sec(s[1]); return [a, b > a ? b : 86400, s[2]]; }).sort((a, b) => a[0] - b[0]);
-    } catch (e) { D.err = e?.code === 'login_unavailable' ? 'login' : 'load_err'; }
+    } catch (e) { this.note('recordings failed:', e); D.err = e?.code === 'login_unavailable' ? 'login' : 'load_err'; }
     if (this.c !== c) return;
     this.D[day] = D;
     delete this.dl[day];
@@ -282,6 +291,7 @@ class YooseePanel extends HTMLElement {
 
   async live() {
     const ent = this.c.live_camera, st = ent && this._hass.states[ent], h = this._hass;
+    this.note('live start', st ? st.state : 'no entity');
     if (!st) { this.liveErr = 'no_live'; return this.render(); }
     if (this.busy) return;
     this.busy = true;
@@ -289,7 +299,7 @@ class YooseePanel extends HTMLElement {
     try { conf = (await h.callWS({ type: 'camera/webrtc/get_client_config', entity_id: ent })).configuration || {}; } catch (e) { }
     this.busy = false;
     if (this.pc || this.alt || this.rec || !this.isConnected || document.hidden || ent !== this.c.live_camera) return;
-    if (!conf) return this.altLive(ent, st);
+    if (!conf) { this.note('no webrtc, using the stream element'); return this.altLive(ent, st); }
     const pc = this.pc = new RTCPeerConnection(conf), q = [], ms = new MediaStream();
     let sid = null;
     this.liveOk = false;
@@ -298,21 +308,21 @@ class YooseePanel extends HTMLElement {
     pc.ontrack = e => { ms.addTrack(e.track); if (this.lv.srcObject !== ms) this.lv.srcObject = ms; this.lv.play().catch(() => { }); };
     const send = c => h.callWS({ type: 'camera/webrtc/candidate', entity_id: ent, session_id: sid, candidate: c }).catch(() => { });
     pc.onicecandidate = e => { if (!e.candidate) return; const c = e.candidate.toJSON(); if (sid) send(c); else q.push(c); };
-    pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed' && this.pc === pc) this.liveFail(); };
+    pc.onconnectionstatechange = () => { if (pc.connectionState !== 'connecting') this.note('webrtc', pc.connectionState); if (pc.connectionState === 'failed' && this.pc === pc) this.liveFail('connection failed'); };
     clearTimeout(this.lto);
-    this.lto = setTimeout(() => { if (this.pc === pc && !this.liveOk) this.liveFail(); }, 20000);
+    this.lto = setTimeout(() => { if (this.pc === pc && !this.liveOk) this.liveFail('no picture in 20 s'); }, 20000);
     try {
       const off = await pc.createOffer();
       await pc.setLocalDescription(off);
       const un = await h.connection.subscribeMessage(m => {
         if (this.pc !== pc) return;
         if (m.type === 'session') { sid = m.session_id; q.splice(0).forEach(send); }
-        else if (m.type === 'answer') pc.setRemoteDescription({ type: 'answer', sdp: m.answer }).catch(() => this.liveFail());
+        else if (m.type === 'answer') pc.setRemoteDescription({ type: 'answer', sdp: m.answer }).catch(e => this.liveFail(e));
         else if (m.type === 'candidate') pc.addIceCandidate(m.candidate).catch(() => { });
-        else if (m.type === 'error') this.liveFail();
+        else if (m.type === 'error') this.liveFail(m);
       }, { type: 'camera/webrtc/offer', entity_id: ent, offer: off.sdp });
       if (this.pc === pc) this.unsub = un; else un();
-    } catch (e) { if (this.pc === pc) this.liveFail(); }
+    } catch (e) { if (this.pc === pc) this.liveFail(e); }
     this.render();
   }
 
@@ -343,7 +353,8 @@ class YooseePanel extends HTMLElement {
     if (this.alt) { this.alt.remove(); this.alt = null; this.lv.classList.remove('hide'); }
   }
 
-  liveFail() {
+  liveFail(why) {
+    this.note('live failed:', why);
     this.stopLive();
     if ((this.tries = (this.tries || 0) + 1) < 3) { setTimeout(() => this.sync(), 3000); return this.render(); }
     this.liveErr = 'live_err';
@@ -375,6 +386,7 @@ class YooseePanel extends HTMLElement {
     if (this.X.job?.state === 'running') return this.toast(this.t('save_busy'));
     const seg = D.segs.find(s => t >= s[0] && t < s[1]) || D.segs.find(s => s[0] >= t);
     if (!seg) return this.toast(this.t('no_rec_at'));
+    this.note('play', day, hms(t));
     const off = Math.max(0, t - seg[0]), rv = this.rv;
     this.stopLive();
     this.abort();
@@ -437,6 +449,7 @@ class YooseePanel extends HTMLElement {
       if (!go) { rv.currentTime = sb.buffered.start(0); rv.play().catch(() => { }); ready(); }
     } catch (e) {
       if (ac.signal.aborted || this.rec !== rec) return;
+      this.note('playback failed:', e);
       this.toast(this.t('play_err'), 4000);
       this.toLive();
     }
@@ -686,7 +699,6 @@ class YooseePanel extends HTMLElement {
     }
     if (a === 'shot') return this.shot();
     if (a === 'fs') return this.fs();
-    if (a === 'dbg') return this.debug();
     if (a === 'live') return this.toLive();
     if (a === 'retry') { this.liveErr = null; this.tries = 0; return this.sync(); }
     if (a === 'seek') return this.seekBy(+v);
@@ -751,7 +763,8 @@ class YooseePanel extends HTMLElement {
     const X = this.X;
     try {
       X.job = (await this.ws({ type: 'yoosee_cloud/export', date: X.day, start: X.a, seconds: X.b - X.a })).job;
-    } catch (e) { return this.toast(this.t('save_err'), 4000); }
+    } catch (e) { this.note('save failed:', e); return this.toast(this.t('save_err'), 4000); }
+    this.note('save', X.day, hms(X.a), X.b - X.a, 's');
     if (this.rec) this.toLive();
     this.render();
     this.xPoll(1000);
@@ -926,29 +939,14 @@ class YooseePanel extends HTMLElement {
     if (!blob) return this.toast(this.t('snap_err'));
     const fl = this.shadowRoot.querySelector('.flash');
     fl.classList.remove('go'); void fl.offsetWidth; fl.classList.add('go');
-    if (await this.save(blob, this.c.name, 'jpg')) this.toast(this.t('snap_ok'));
-  }
-
-  async debug() {
-    try {
-      const { text } = await this.ws({ type: 'yoosee_cloud/debug' });
-      if (await this.save(new Blob([text], { type: 'text/plain' }), 'yoosee-debug', 'log') === null) return;
-      const b = this.shadowRoot.querySelector('.dbg');
-      b.classList.add('ok');
-      clearTimeout(this.dt);
-      this.dt = setTimeout(() => b.classList.remove('ok'), 2000);
-    } catch (e) { this.toast(this.t('debug_err'), 4000); }
-  }
-
-  async save(blob, title, ext) {
-    const d = new Date(), name = `${title}-${dkey(d)}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${ext}`.replace(/[\\/:*?"<>|\s]+/g, '_');
-    const file = new File([blob], name, { type: blob.type });
-    if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); return false; } catch (e) { if (e?.name === 'AbortError') return null; } }
+    const d = new Date(), name = `${this.c.name}-${dkey(d)}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.jpg`.replace(/[\\/:*?"<>|\s]+/g, '_');
+    const file = new File([blob], name, { type: 'image/jpeg' });
+    if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); return; } catch (e) { if (e?.name === 'AbortError') return; } }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob); a.download = name;
     document.body.append(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    return true;
+    this.toast(this.t('snap_ok'));
   }
 
   fs() {

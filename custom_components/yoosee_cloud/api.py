@@ -4,6 +4,7 @@ import hmac
 import logging
 import secrets
 from datetime import date, datetime, time, timedelta
+from time import monotonic
 from urllib.parse import quote
 
 import voluptuous as vol
@@ -17,7 +18,6 @@ from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN, EXPORT_MAX_S, EXPORT_URL, LIVE_URL, STREAM_URL, STREAM_URL_TTL_S
 from .controller import Controller
-from .debug import debug_log
 from .gwell import fmp4, gute
 from .gwell.client import GwellError
 from .login import LoginUnavailable
@@ -135,15 +135,11 @@ async def ws_stop(hass, connection, msg):
     connection.send_result(msg["id"], {})
 
 
-@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/debug", **_TARGET})
-@websocket_api.require_admin
-@websocket_api.async_response
-async def ws_debug(hass, connection, msg):
-    c = _ctrl(hass, msg.get("entry_id"), msg.get("device_id"))
-    if c is None:
-        connection.send_error(msg["id"], "not_found", "no such camera")
-        return
-    connection.send_result(msg["id"], {"text": await debug_log(hass, c)})
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/note", vol.Required("text"): vol.All(str, vol.Length(max=500))})
+@callback
+def ws_note(hass, connection, msg):
+    _LOGGER.debug("browser: %s", msg["text"])
+    connection.send_result(msg["id"])
 
 
 def _job(hass, connection, c: Controller) -> dict | None:
@@ -199,12 +195,15 @@ async def ws_export_delete(hass, connection, msg):
 @callback
 def async_register_ws(hass: HomeAssistant) -> None:
     for cmd in (ws_cameras, ws_days, ws_recordings, ws_clip, ws_stop, ws_export, ws_export_status, ws_export_delete,
-                ws_debug):
+                ws_note):
         websocket_api.async_register_command(hass, cmd)
 
 
 async def _serve(request: web.Request, gen, label: str, live: bool = False) -> web.StreamResponse:
     log = _LOGGER.debug if live else _LOGGER.info
+    started = monotonic()
+    size = 0
+    _LOGGER.debug("%s: requested", label)
     try:
         try:
             first = await gen.__anext__()
@@ -214,6 +213,7 @@ async def _serve(request: web.Request, gen, label: str, live: bool = False) -> w
         except (GwellError, LoginUnavailable, OSError) as e:
             log("%s failed: %s", label, e)
             return web.Response(status=502, text=str(e))
+        _LOGGER.debug("%s: first data after %.1f s", label, monotonic() - started)
         headers = {"Content-Type": "video/x-flv", "Cache-Control": "no-store"}
         if not live:
             headers = {"Content-Type": "video/mp4", "Cache-Control": "no-store",
@@ -222,13 +222,16 @@ async def _serve(request: web.Request, gen, label: str, live: bool = False) -> w
         await resp.prepare(request)
         try:
             await resp.write(first)
+            size = len(first)
             async for chunk in gen:
                 await resp.write(chunk)
+                size += len(chunk)
             await resp.write_eof()
         except (ConnectionResetError, GwellError) as e:
-            _LOGGER.debug("stream ended: %s", e)
+            _LOGGER.debug("%s: stream ended: %s", label, type(e).__name__ if isinstance(e, OSError) else e)
         return resp
     finally:
+        _LOGGER.debug("%s: closed after %.1f s, %d bytes", label, monotonic() - started, size)
         await gen.aclose()
 
 
@@ -283,4 +286,4 @@ class LiveView(HomeAssistantView):
             return web.Response(status=404)
         url = await c.rtsp_url()
         gen = c.rtsp_stream(url) if url else c.live_stream()
-        return await _serve(request, gen, "live %s" % c.name, live=True)
+        return await _serve(request, gen, "live view (%s)" % ("local RTSP" if url else "cloud"), live=True)

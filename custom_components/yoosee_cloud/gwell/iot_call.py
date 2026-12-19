@@ -145,8 +145,9 @@ class IotCall:
                     yield item
 
     async def close(self) -> None:
-        _LOGGER.debug("call ended while %s: %d packets, control acked %d, camera start %s, %d bytes, %d skipped", self._step,
-                      self._packets, self._control.snd_una, self._camera_started, self._received, self._parser.skipped)
+        _LOGGER.debug("call ended while %s: %d packets, control acked %d, camera start %s, %d bytes, stream v%d, %d skipped",
+                      self._step, self._packets, self._control.snd_una, self._camera_started, self._received,
+                      self._parser.version, self._parser.skipped)
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -256,7 +257,7 @@ class IotCall:
         for kind, body in records:
             self._records += 1
             if self._records <= LOGGED_RECORDS or kind != iot_media.TLV_AV:
-                _LOGGER.debug("record type %d, %d bytes, %s", kind, len(body), body[:32].hex())
+                _LOGGER.debug("record type %d, %d bytes, %s", kind, len(body), (body[:32] if kind == iot_media.TLV_AV else body).hex())
             if kind == iot_media.TLV_AV:
                 self._av.put_nowait(body)
             elif kind == iot_media.TLV_CONTROL:

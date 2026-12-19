@@ -65,6 +65,7 @@ class Account:
             try:
                 acc = await account_login(keys, d[CONF_ACCOUNT], d[CONF_ACCOUNT_PASSWORD], d[CONF_LOGIN_REGION])
             except LoginFailed:
+                _LOGGER.warning("Yoosee sign-in was rejected, asking for the password again")
                 self.entry.async_start_reauth(self.hass)
                 raise
             self.hass.config_entries.async_update_entry(self.entry, data={**d, CONF_P2P: account_to_dict(acc)})
@@ -83,6 +84,7 @@ class Account:
                     except DeviceListError:
                         if relogin:
                             raise
+                        _LOGGER.debug("camera list refused, signing in again")
             return self._list
 
     async def password(self, dev_id: int) -> str:

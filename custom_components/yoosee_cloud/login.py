@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -9,6 +10,8 @@ from pathlib import Path
 from .gwell.account import LOGIN_URL, AppKeys, LoginError, build_login_request, parse_login_response, phone_uuid
 from .const import DOMAIN, KEY_FIELDS
 from .gwell.cloud import P2PAccount
+
+_LOGGER = logging.getLogger(__name__)
 
 APP_KEYS_FILE = Path(__file__).parent / "app_keys.json"
 LANGUAGE = "en"
@@ -58,11 +61,19 @@ async def account_login(keys: AppKeys, account: str, password: str, login_region
     region = login_region.upper()
     headers, body = build_login_request(keys, account, password, unique_id=phone_uuid(unique_seed(account)),
                                         login_region=region, language=LANGUAGE, region=region, area=region)
-    resp = await asyncio.to_thread(_post, LOGIN_URL, headers, body)
+    _LOGGER.debug("cloud sign-in, region %s", region)
     try:
-        return parse_login_response(resp)
+        resp = await asyncio.to_thread(_post, LOGIN_URL, headers, body)
+    except LoginUnavailable as e:
+        _LOGGER.debug("cloud sign-in failed: %s", e)
+        raise
+    try:
+        acc = parse_login_response(resp)
     except LoginError as e:
+        _LOGGER.debug("cloud sign-in rejected: %s", e)
         raise LoginFailed(str(e)) from None
+    _LOGGER.debug("cloud sign-in ok, iotvideo keys %s", bool(acc.access_id and acc.access_token))
+    return acc
 
 
 _OPTIONAL = ("cloud_user_id", "cloud_session_id", "access_id", "access_token", "area", "reg_region")

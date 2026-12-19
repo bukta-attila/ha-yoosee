@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from types import MappingProxyType
 
@@ -10,10 +11,11 @@ from homeassistant.core import HomeAssistant
 
 from .api import ExportView, LiveView, StreamView, async_register_ws
 from .const import (CONF_DEVICE_ID, CONF_DEVICES, CONF_LIVE, CONF_RTSP_PASSWORD, CONF_SIDEBAR, CONF_SOURCE, DOMAIN,
-                    ENTRY_VERSION, PANEL_ELEMENT, PANEL_URL, PANEL_VERSION, SOURCE_AUTO, STATIC_URL, SUBENTRY_CAMERA)
+                    ENTRY_VERSION, KEY_FIELDS, PANEL_ELEMENT, PANEL_URL, PANEL_VERSION, SOURCE_AUTO, STATIC_URL, SUBENTRY_CAMERA)
 from .controller import Account, camera_subentries
 from .diagnostics import start_recording
 
+_LOGGER = logging.getLogger(__name__)
 _FRONTEND = Path(__file__).parent / "frontend"
 PLATFORMS = ["camera"]
 
@@ -50,7 +52,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.http.register_view(ExportView())
         async_register_ws(hass)
         hass.data[DOMAIN + "_http"] = True
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = Account(hass, entry)
+    account = hass.data.setdefault(DOMAIN, {})[entry.entry_id] = Account(hass, entry)
+    _LOGGER.debug("setup: %d cameras: %s, own app keys %s", len(account.cameras),
+                  ", ".join(f"{'IoTVideo' if c.is_iot else 'Gwell'} {len(str(c.dev_id))} digits source {c.source}"
+                            for c in account.cameras.values()), any(entry.options.get(k) for k in KEY_FIELDS))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     _update_panel(hass)
     entry.async_on_unload(entry.add_update_listener(_reload))
@@ -61,6 +66,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
     await hass.data[DOMAIN].pop(entry.entry_id).shutdown()
+    _LOGGER.debug("unloaded")
     _update_panel(hass)
     return True
 
@@ -72,6 +78,7 @@ def _state(entry: ConfigEntry) -> tuple:
 async def _reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
     account = hass.data[DOMAIN].get(entry.entry_id)
     if account and (account.options, account.subentry_state) != _state(entry):
+        _LOGGER.debug("settings changed, reloading")
         await hass.config_entries.async_reload(entry.entry_id)
 
 

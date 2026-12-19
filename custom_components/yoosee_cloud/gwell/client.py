@@ -419,8 +419,10 @@ class MediaSession:
         try:
             await asyncio.wait_for(self._ready.wait(), PUNCH_TIMEOUT_S)
         except asyncio.TimeoutError as e:
+            _LOGGER.debug("no answer to %d ping rounds, direct address and %d relays", self._counter, len(self.relays))
             raise GwellError("no path to the camera") from e
-        _LOGGER.debug("connected %s", "directly" if self.direct_ok else "over a relay")
+        _LOGGER.debug("connected %s after %d ping rounds", "directly" if self.direct_ok else
+                      f"over relay {self.relays.index(self.relay_ok) if self.relay_ok in self.relays else '?'}", self._counter)
 
     def _spawn(self, coro) -> None:
         t = asyncio.ensure_future(coro)

@@ -53,7 +53,8 @@ async def write_part(ffmpeg: str, chunks: AsyncIterator[bytes], path: Path, seco
     proc = await asyncio.create_subprocess_exec(
         ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "mov", "-i", "pipe:0", "-t", str(seconds),
         "-c", "copy", "-progress", "pipe:1", "-nostats", "-y", str(path),
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    errors = asyncio.ensure_future(proc.stderr.read())
 
     async def watch() -> None:
         async for line in proc.stdout:
@@ -81,7 +82,9 @@ async def write_part(ffmpeg: str, chunks: AsyncIterator[bytes], path: Path, seco
             await proc.wait()
         w.cancel()
     if proc.returncode != 0 or not path.exists():
-        raise ExportError("ffmpeg failed on %s" % path.name)
+        detail = " | ".join((await errors).decode(errors="replace").split("\n")[-4:]).strip(" |") or "no output"
+        raise ExportError(f"ffmpeg failed on {path.name} with code {proc.returncode}: {detail}")
+    errors.cancel()
 
 
 async def join(ffmpeg: str, parts: list[Path], out: Path) -> None:

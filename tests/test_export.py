@@ -43,6 +43,13 @@ class PiecesTest(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg not installed")
 class ExportTest(unittest.TestCase):
+    def test_ffmpeg_error_is_reported(self):
+        async def chunks():
+            yield b"not a video"
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaisesRegex(export.ExportError, "with code \\d+: .*Invalid data"):
+                asyncio.run(export.write_part("ffmpeg", chunks(), Path(td) / "a.mp4", 5, lambda s: None))
+
     def test_export_two_recordings(self):
         asyncio.run(asyncio.wait_for(self._run(), 120))
 

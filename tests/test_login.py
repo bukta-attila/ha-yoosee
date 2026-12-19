@@ -180,9 +180,12 @@ class AccountLoginTest(unittest.TestCase):
     def test_rejects_numeric_and_error_response(self):
         with self.assertRaises(login.LoginFailed):
             asyncio.run(login.account_login(KEYS, "12345", "pw", "HU"))
-        with mock.patch.object(login, "_post", lambda *a: {"code": 2, "msg": "x", "data": None}):
+        with (mock.patch.object(login, "_post", lambda *a: {"code": 2, "msg": "x", "data": None}),
+              self.assertLogs(login._LOGGER, "DEBUG") as logs):
             with self.assertRaises(login.LoginFailed):
                 asyncio.run(login.account_login(KEYS, "a@b.c", "pw", "HU"))
+        self.assertIn("cloud sign-in, region HU", logs.output[0])
+        self.assertIn("cloud sign-in rejected", logs.output[1])
 
 
 if __name__ == "__main__":

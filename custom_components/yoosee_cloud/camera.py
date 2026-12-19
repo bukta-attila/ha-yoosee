@@ -52,6 +52,7 @@ class YooseeCamera(Camera):
         self._image: bytes | None = None
         self._image_at = 0.0
         self._image_seq = -1
+        self._source = None
         self.stream_options = {CONF_RTSP_TRANSPORT: "udp"}
 
     async def stream_source(self) -> str | None:
@@ -86,8 +87,10 @@ class YooseeCamera(Camera):
                     image = await rtsp_jpeg(ffmpeg, url)
                 if image:
                     c.rtsp_ok()
+                    self._log_source("local RTSP")
                     self._image, self._image_at = image, time.monotonic()
                     return image
+                _LOGGER.debug("snapshot over local RTSP failed")
                 c.rtsp_broken()
             if c.source == SOURCE_LOCAL:
                 return self._image
@@ -100,8 +103,16 @@ class YooseeCamera(Camera):
                 _LOGGER.debug("snapshot failed: %s", e)
                 return self._image
             if key and (image := await to_jpeg(get_ffmpeg_manager(self.hass).binary, key)):
+                self._log_source("cloud")
                 self._image, self._image_at, self._image_seq = image, time.monotonic(), c.keyframe_seq
+            else:
+                _LOGGER.debug("snapshot from the cloud failed: %s", "no picture from the camera" if not key else "picture not decodable")
             return self._image
+
+    def _log_source(self, source: str) -> None:
+        if source != self._source:
+            _LOGGER.debug("snapshots now from %s", source)
+            self._source = source
 
     async def async_will_remove_from_hass(self) -> None:
         if self.stream:

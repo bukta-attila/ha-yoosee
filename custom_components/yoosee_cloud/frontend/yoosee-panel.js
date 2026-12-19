@@ -10,6 +10,8 @@ const sec = s => { const [h, m, x] = s.split(':').map(Number); return h * 3600 +
 const hms = v => `${pad(Math.floor(v / 3600))}:${pad(Math.floor(v / 60) % 60)}:${pad(Math.floor(v) % 60)}`;
 const hm = v => `${pad(Math.floor(v / 3600))}:${pad(Math.floor(v / 60) % 60)}`;
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const ms = v => `${Math.floor(v / 60)}:${pad(Math.floor(v) % 60)}`;
+const XMAX = 1800;
 const nowSec = () => { const d = new Date(); return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds(); };
 const esc = s => String(s).replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
 const icon = n => `<ha-icon icon="mdi:${n}"></ha-icon>`;
@@ -81,6 +83,12 @@ ha-icon{--mdc-icon-size:22px;display:flex}
 .seek ha-icon{--mdc-icon-size:20px}
 .hint{font-size:13px;color:var(--mu);text-align:center;margin:0}
 .hint:empty,.dbg[hidden]{display:none}
+.dbg{display:grid;place-items:center;align-self:flex-end;width:40px;height:40px;border-radius:50%;background:var(--sf);color:var(--fg);transition:color .3s,transform .2s}
+.dbg:active{transform:scale(.9)}
+.dbg ha-icon{grid-area:1/1;--mdc-icon-size:20px;transition:transform .35s cubic-bezier(.34,1.56,.64,1),opacity .2s}
+.dbg ha-icon+ha-icon,.dbg.ok ha-icon{transform:scale(.3) rotate(-45deg);opacity:0}
+.dbg.ok{color:var(--success-color,#43a047)}
+.dbg.ok ha-icon+ha-icon{transform:none;opacity:1}
 .shade.dcal{background:transparent;display:block;animation:fd .15s}
 .dcalbox{position:fixed;width:320px;max-width:calc(100vw - 24px);max-height:76vh;overflow:auto;background:var(--sh);border-radius:16px;padding:14px 16px;display:flex;flex-direction:column;gap:12px;box-shadow:0 12px 44px rgba(0,0,0,.5);animation:pop .16s ease}
 @keyframes pop{from{opacity:0;transform:scale(.96)}}
@@ -99,7 +107,56 @@ ha-icon{--mdc-icon-size:22px;display:flex}
 .pcal button.td{color:var(--ac);font-weight:600}
 .pcal button.on{background:var(--ac);color:var(--acf)}
 .toast{position:fixed;left:50%;bottom:calc(24px + var(--safe-area-inset-bottom,0px));transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 16px;border-radius:20px;font-size:14px;z-index:6;max-width:90%;text-align:center}
+.xsel{position:absolute;top:0;bottom:0;background:color-mix(in srgb,var(--ac) 22%,transparent);border-block:2px solid var(--ac);box-sizing:border-box;pointer-events:none;z-index:1}
+.xsel .xf{position:absolute;left:0;top:0;bottom:0;background:color-mix(in srgb,var(--ac) 40%,transparent)}
+.xh{position:absolute;top:-2px;bottom:-2px;width:14px;background:var(--ac);pointer-events:auto;touch-action:none;cursor:ew-resize;display:grid;place-items:center}
+.xh::before{content:"";position:absolute;inset:0 -10px}
+.xh::after{content:"";width:2px;height:18px;border-radius:1px;background:var(--acf)}
+.xh.a{left:0;border-radius:6px 0 0 6px}
+.xh.b{right:0;border-radius:0 6px 6px 0}
+.xbar{background:var(--sh);border:1px solid var(--ln);border-radius:14px;padding:12px 12px 12px 16px;animation:dn .28s cubic-bezier(.2,.8,.2,1)}
+@keyframes dn{from{opacity:0;transform:translateY(-10px)}}
+.xbar .xc{display:flex;align-items:center;gap:12px;min-height:48px}
+.xs{position:fixed;left:0;right:0;bottom:0;max-width:480px;margin:0 auto;z-index:5;background:var(--sh);border-radius:20px 20px 0 0;box-shadow:0 -8px 30px rgba(0,0,0,.35);padding:0 20px calc(22px + var(--safe-area-inset-bottom,0px));animation:up .32s cubic-bezier(.2,.8,.2,1)}
+.xs.drag{transition:none}
+.xs.shut{transition:transform .26s cubic-bezier(.2,.8,.2,1)}
+.xg{height:28px;margin:0 -20px 4px;display:grid;place-items:center;touch-action:none;cursor:grab}
+.xg i{width:40px;height:5px;border-radius:3px;background:var(--ln)}
+.xs .xc{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.xs .xc>.xl,.xs .xc>.xgo{grid-column:1/-1}
+.xs .xc.run{display:flex;align-items:center;gap:16px}
+.xs .xc.done{grid-template-columns:auto 1fr auto auto;align-items:center}
+.app.xo .wrap{padding-bottom:calc(300px + var(--safe-area-inset-bottom,0px))}
+.xt{height:56px;padding:0 14px;border-radius:12px;background:var(--sf);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px}
+.xbar .xt{height:48px;align-items:flex-start}
+.xt span{font-size:11px;color:var(--mu)}
+.xt b{font-size:19px;font-weight:400;font-variant-numeric:tabular-nums}
+.xl{display:flex;gap:6px}
+.xs .xl button{flex:1}
+.xl button{height:38px;padding:0 14px;border-radius:19px;background:var(--sf);font-size:13px}
+.xl button.on,.xgo{background:var(--ac);color:var(--acf)}
+.xbar .xl{margin-left:4px}
+.xgo{height:48px;padding:0 26px;border-radius:24px;font-size:15px;font-weight:500;display:flex;align-items:center;justify-content:center;gap:8px}
+.xbar .xgo{height:44px;margin-left:auto}
+.xgo ha-icon{--mdc-icon-size:20px}
+.xi{width:44px;height:44px;flex:none;border-radius:50%;background:var(--sf);display:grid;place-items:center}
+.xi.bad{color:var(--bad)}
+.xi ha-icon{--mdc-icon-size:20px}
+.xpw{flex:1;display:flex;flex-direction:column;gap:9px;min-width:0}
+.xph{display:flex;justify-content:space-between;font-size:15px;font-variant-numeric:tabular-nums}
+.xph span+span{color:var(--mu)}
+.xp{height:8px;border-radius:4px;background:var(--sf);overflow:hidden}
+.xp i{display:block;height:100%;background:var(--ac);border-radius:4px;transition:width .4s linear}
+.xok{width:44px;height:44px;flex:none;border-radius:50%;display:grid;place-items:center;color:var(--success-color,#43a047);background:color-mix(in srgb,var(--success-color,#43a047) 18%,transparent);animation:ok .3s cubic-bezier(.2,.8,.2,1)}
+@keyframes ok{from{transform:scale(.6);opacity:0}}
+.xinfo{display:flex;flex-direction:column;gap:2px;min-width:0;font-variant-numeric:tabular-nums}
+.xbar .xinfo{flex-direction:row;align-items:baseline;gap:10px}
+.xinfo b{font-size:16px;font-weight:400;white-space:nowrap}
+.xinfo span{font-size:13px;color:var(--mu)}
+.xbar .xc.done .xgo{margin-left:0}
+.xbar .xc.done .xinfo{margin-right:auto}
 @media (max-width:600px){.wrap{padding-top:0}.stage{margin:0 -16px;border-radius:0}}
+@media (max-width:600px),(pointer:coarse){.dbg{position:fixed;right:calc(16px + var(--safe-area-inset-right,0px));bottom:calc(16px + var(--safe-area-inset-bottom,0px));z-index:2}.wrap{padding-bottom:calc(72px + var(--safe-area-inset-bottom,0px))}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 `;
 
@@ -133,14 +190,15 @@ class YooseePanel extends HTMLElement {
       <div class="scr"><div class="wrap"><div class="stage"><img class="post hide" alt=""><div class="box"><video class="lv" playsinline autoplay muted></video><video class="rv hide" playsinline muted></video></div><div class="ov"></div><div class="flash"></div></div>
       <div class="rest"><div class="cbar"></div>
         <div class="gh"><span>${t('playback')}</span><button class="daybtn" data-a="cal"></button></div>
-        <div class="zt"><div class="zq"><div class="zw"><i class="zp"></i><div class="zs"><div class="rrbox"></div><div class="zk"></div></div><i class="zp"></i></div></div><i class="zc"></i><span class="zl"></span></div>
+        <div class="zt"><div class="zq"><div class="zw"><i class="zp"></i><div class="zs"><div class="rrbox"></div><div class="zk"></div><div class="xsel" hidden><i class="xf"></i><b class="xh a" data-h="a"></b><b class="xh b" data-h="b"></b></div></div><i class="zp"></i></div></div><i class="zc"></i><span class="zl"></span></div>
+        <div class="xbar" hidden><div class="xc"></div></div>
         <div class="seek"><button data-a="seek:-10" aria-label="${t('seek_back')}">${icon('rewind-10')}</button><button class="z" data-a="zoom:-1" aria-label="${t('zoom_out')}">${icon('magnify-minus-outline')}</button><button class="z" data-a="zoom:1" aria-label="${t('zoom_in')}">${icon('magnify-plus-outline')}</button><button data-a="seek:10" aria-label="${t('seek_fwd')}">${icon('fast-forward-10')}</button></div>
         <p class="hint"></p><div class="calin"></div>
-        <div class="gh dbg" hidden><span>${t('debug')}</span><button class="daybtn" data-a="dbg">${icon('bug-outline')}<span>${t('debug_get')}</span></button></div><p class="hint dbg" hidden>${t('debug_hint')}</p></div></div></div>
-      <div class="sh"></div><div class="toast" hidden></div></div>`;
+        <button class="dbg" data-a="dbg" title="${t('debug_get')}" aria-label="${t('debug_get')}" hidden>${icon('bug-outline')}${icon('check')}</button></div></div></div>
+      <div class="xs" hidden><div class="xg"><i></i></div><div class="xc"></div></div><div class="sh"></div><div class="toast" hidden></div></div>`;
     const $ = s => r.querySelector(s);
-    Object.assign(this, { scr: $('.scr'), h1: $('h1'), csel: $('select'), stage: $('.stage'), post: $('.post'), box: $('.box'), lv: $('.lv'), rv: $('.rv'), ov: $('.ov'), rest: $('.rest'), sh: $('.sh'), tst: $('.toast'), cbar: $('.cbar'), daybtn: $('.daybtn'), zt: $('.zt'), zq: $('.zq'), zw: $('.zw'), zs: $('.zs'), rrbox: $('.rrbox'), zk: $('.zk'), zl: $('.zl'), hintEl: $('.hint'), calin: $('.calin') });
-    for (const x of r.querySelectorAll('.dbg')) x.hidden = !this._hass.user?.is_admin;
+    Object.assign(this, { scr: $('.scr'), h1: $('h1'), csel: $('select'), stage: $('.stage'), post: $('.post'), box: $('.box'), lv: $('.lv'), rv: $('.rv'), ov: $('.ov'), rest: $('.rest'), sh: $('.sh'), tst: $('.toast'), cbar: $('.cbar'), daybtn: $('.daybtn'), zt: $('.zt'), zq: $('.zq'), zw: $('.zw'), zs: $('.zs'), rrbox: $('.rrbox'), zk: $('.zk'), zl: $('.zl'), hintEl: $('.hint'), calin: $('.calin'), app: $('.app'), xsel: $('.xsel'), xf: $('.xf'), xbar: $('.xbar'), xs: $('.xs') });
+    $('.dbg').hidden = !this._hass.user?.is_admin;
     this.zIn = r.querySelector('[data-a="zoom:1"]');
     this.zOut = r.querySelector('[data-a="zoom:-1"]');
     this.Z = { w: 0, prog: null, f: false, u: false, raf: null, pn: null, t0: null, m: null, kr: null, c: null, st: null };
@@ -161,6 +219,7 @@ class YooseePanel extends HTMLElement {
     rv.addEventListener('ended', () => { const p = this.rec, s = this.D[p?.day]?.segs || [], i = s.findIndex(x => x[2] === p?.name), n = s[i + 1]; if (n && n[0] - s[i][1] < 5) this.play(n[0], p.day); });
     document.addEventListener('visibilitychange', () => (document.hidden ? this.stopLive() : this.sync()));
     this.zBind();
+    this.xBind();
     new ResizeObserver(() => this.zResize()).observe(this.scr);
     this.cams = (await this._hass.callWS({ type: 'yoosee_cloud/cameras' })).cameras;
     this.csel.replaceChildren(...this.cams.map((c, i) => new Option(c.name, i)));
@@ -170,13 +229,16 @@ class YooseePanel extends HTMLElement {
   }
 
   connectedCallback() { if (this.c) this.sync(); }
-  disconnectedCallback() { this.toLive(true); this.stopLive(); }
+  disconnectedCallback() { this.toLive(true); this.stopLive(); clearTimeout(this.X?.pt); }
 
   use(c) {
     if (!c) return;
     this.toLive(true);
     this.stopLive();
     Object.assign(this, { c, D: {}, dl: {}, first: null, day: dkey(new Date()), liveErr: null, cal: null, tries: 0, zDay: null });
+    clearTimeout(this.X?.pt);
+    this.X = { open: false, a: 0, b: 0, len: 5, day: null, job: null, file: null, pt: null };
+    this.xPoll();
     if (this.Z) this.Z.c = null;
     this.h1.textContent = c.name;
     this.post.classList.add('hide');
@@ -310,6 +372,7 @@ class YooseePanel extends HTMLElement {
   async play(t, day = this.day) {
     const D = this.D[day];
     if (!D) return;
+    if (this.X.job?.state === 'running') return this.toast(this.t('save_busy'));
     const seg = D.segs.find(s => t >= s[0] && t < s[1]) || D.segs.find(s => s[0] >= t);
     if (!seg) return this.toast(this.t('no_rec_at'));
     const off = Math.max(0, t - seg[0]), rv = this.rv;
@@ -399,8 +462,9 @@ class YooseePanel extends HTMLElement {
       ${!rec && this.liveErr === 'no_live' ? `<div class="ld gls">${t('no_live')}</div>` : ''}
       ${rec ? `<button class="live gls fd" data-a="live">${icon('play')}${t('back_live')}</button>` : ''}
       <button class="fsx gls" data-a="fs" aria-label="${t('exit_fullscreen')}">${icon('fullscreen-exit')}</button>`;
+    const xj = this.X.job?.state === 'running';
     this.cbar.innerHTML = `<button data-a="snd" class="${this.un ? 'on' : ''}" aria-label="${t('sound')}" aria-pressed="${!!this.un}">${icon(this.un ? 'volume-high' : 'volume-off')}</button>
-      <button data-a="shot" aria-label="${t('snapshot')}">${icon('camera')}</button><button data-a="fs" aria-label="${t('fullscreen')}">${icon('fullscreen')}</button>`;
+      <button data-a="shot" aria-label="${t('snapshot')}">${icon('camera')}</button><button data-a="dl" class="${this.X.open ? 'on' : ''}" aria-label="${t('save_clip')}" aria-expanded="${this.X.open}">${icon(xj && !this.X.open ? 'progress-download' : 'download')}</button><button data-a="fs" aria-label="${t('fullscreen')}">${icon('fullscreen')}</button>`;
     this.daybtn.className = 'daybtn' + (this.cal ? ' on' : '');
     this.daybtn.innerHTML = `${icon('calendar-month')}<span>${day === T ? t('calendar') : esc(this.dayLb(day))}</span>`;
     this.hintEl.textContent = D?.err ? t(D.err) : (D && !D.segs.length ? t('no_rec') : '');
@@ -409,6 +473,7 @@ class YooseePanel extends HTMLElement {
     this.zIn.disabled = !!cw && this.Z.w >= cw * 60 * 0.99;
     this.zDraw();
     this.zInit();
+    this.xRender();
     const calInner = this.cal ? this.calHtml() : '';
     if (this.desktop) {
       this.calin.innerHTML = '';
@@ -630,6 +695,211 @@ class YooseePanel extends HTMLElement {
     if (a === 'close') { this.cal = null; return this.render(); }
     if (a === 'm') { const d = new Date(this.cal + '-15T12:00:00'); d.setMonth(d.getMonth() + +v); this.cal = dkey(d).slice(0, 7); return this.render(); }
     if (a === 'day') { this.day = v; this.cal = null; this.Z.c = null; this.zDay = null; return this.sync(); }
+    if (a === 'dl') return this.X.open ? this.xClose() : this.xOpen();
+    if (a === 'xset') return this.xSet(v, this.rec && this.rec.day === this.X.day ? this.rec.t : this.zat());
+    if (a === 'xlen') return this.xLen(+v);
+    if (a === 'xgo') return this.xGo();
+    if (a === 'xdel') return this.xDel();
+    if (a === 'xplay') return this.xPlay();
+    if (a === 'xsave') return this.xSave();
+  }
+
+  xOpen() {
+    const X = this.X;
+    X.open = true;
+    if (!X.job) {
+      const n = X.len || 5, mx = this.maxT();
+      X.day = this.day;
+      X.a = Math.floor(this.rec && this.rec.day === this.day ? this.rec.t : this.zat());
+      X.b = Math.min(X.a + n * 60, mx);
+      X.a = Math.max(0, Math.min(X.a, X.b - n * 60));
+      X.len = n;
+    }
+    this.xs.classList.remove('shut', 'drag');
+    this.xs.style.transform = '';
+    this.render();
+  }
+
+  xClose() {
+    const X = this.X;
+    if (!X.open) return;
+    if (this.desktop || this.xs.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches) { X.open = false; return this.render(); }
+    this.xs.classList.remove('drag');
+    this.xs.classList.add('shut');
+    this.xs.style.transform = 'translateY(100%)';
+    setTimeout(() => { X.open = false; this.xs.classList.remove('shut'); this.xs.style.transform = ''; this.render(); }, 260);
+  }
+
+  xSet(h, x) {
+    const X = this.X, mx = this.maxT(X.day);
+    x = Math.floor(x);
+    if (h === 'a') { X.a = clamp(x, Math.max(0, X.b - XMAX), X.b - 1); }
+    else { X.b = clamp(x, X.a + 1, Math.min(mx, X.a + XMAX)); }
+    X.len = [1, 5, 10].find(n => n * 60 === X.b - X.a) || null;
+    this.xRender();
+  }
+
+  xLen(n) {
+    const X = this.X;
+    X.b = Math.min(X.a + n * 60, this.maxT(X.day));
+    X.a = Math.max(0, X.b - n * 60);
+    X.len = n;
+    this.xRender();
+  }
+
+  async xGo() {
+    const X = this.X;
+    try {
+      X.job = (await this.ws({ type: 'yoosee_cloud/export', date: X.day, start: X.a, seconds: X.b - X.a })).job;
+    } catch (e) { return this.toast(this.t('save_err'), 4000); }
+    if (this.rec) this.toLive();
+    this.render();
+    this.xPoll(1000);
+  }
+
+  async xPoll(wait = 0) {
+    const X = this.X, c = this.c;
+    clearTimeout(X.pt);
+    if (wait) { X.pt = setTimeout(() => this.xPoll(), wait); return; }
+    let j = null;
+    try { j = (await this.ws({ type: 'yoosee_cloud/export_status' })).job; } catch (e) { return; }
+    if (this.c !== c || this.X !== X) return;
+    const was = X.job?.state;
+    X.job = j;
+    if (j?.state === 'error') {
+      X.job = null;
+      this.toast(this.t('save_err'), 4000);
+      this.ws({ type: 'yoosee_cloud/export_delete' }).catch(() => { });
+    }
+    if (j && j.state !== 'error' && !X.day) { X.day = j.start.slice(0, 10); X.a = sec(j.start.slice(11, 19)); X.b = X.a + j.seconds; }
+    if (j?.state === 'done' && was !== 'done') this.xFetch(j);
+    if (j?.state === 'running') X.pt = setTimeout(() => this.xPoll(), 1000);
+    this.render();
+  }
+
+  xName(j) { return `${this.c.name} ${j.start.slice(0, 10)} ${j.start.slice(11, 16).replace(':', '.')}.mp4`; }
+
+  async xFetch(j) {
+    const X = this.X;
+    X.file = null;
+    if (this.desktop || !navigator.canShare || !j.url) return;
+    try {
+      const r = await fetch(j.url);
+      if (!r.ok) return;
+      const f = new File([await r.blob()], this.xName(j), { type: 'video/mp4' });
+      if (this.X === X && X.job?.id === j.id && navigator.canShare({ files: [f] })) { X.file = f; this.xRender(); }
+    } catch (e) { }
+  }
+
+  async xSave() {
+    const X = this.X, j = X.job;
+    if (!j) return;
+    if (X.file) { try { await navigator.share({ files: [X.file] }); return; } catch (e) { if (e?.name === 'AbortError') return; } }
+    let url = null;
+    try { url = (await this.ws({ type: 'yoosee_cloud/export_status' })).job?.url; } catch (e) { }
+    if (!url) return this.toast(this.t('save_err'), 4000);
+    const a = document.createElement('a');
+    a.href = url; a.download = this.xName(j);
+    document.body.append(a); a.click(); a.remove();
+  }
+
+  async xDel() {
+    const X = this.X, run = X.job?.state === 'running';
+    clearTimeout(X.pt);
+    X.job = null; X.file = null;
+    await this.ws({ type: 'yoosee_cloud/export_delete' }).catch(() => { });
+    if (run) return this.render();
+    this.xClose();
+  }
+
+  async xPlay() {
+    const X = this.X;
+    if (!this.D[X.day]) await this.load(X.day);
+    if (this.day !== X.day) { this.day = X.day; this.zDay = null; }
+    this.zGo(X.a);
+    this.play(X.a, X.day);
+  }
+
+  xHtml() {
+    const t = k => this.t(k), X = this.X, j = X.job;
+    if (j?.state === 'running') {
+      const pct = j.seconds ? Math.min(100, j.done / j.seconds * 100) : 0;
+      return ['run', `<div class="xpw"><div class="xph"><span>${t('saving')}</span><span>${ms(j.done)} / ${ms(j.seconds)}</span></div><div class="xp" role="progressbar" aria-label="${t('saving')}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}"><i style="width:${pct.toFixed(1)}%"></i></div></div>
+        <button class="xi bad" data-a="xdel" aria-label="${t('cancel')}">${icon('close')}</button>`];
+    }
+    if (j?.state === 'done') {
+      const mb = j.size / 1048576, len = j.seconds % 60 ? ms(j.seconds) : `${j.seconds / 60} ${t('min')}`;
+      const wait = !this.desktop && navigator.canShare && !X.file;
+      return ['done', `<div class="xok">${icon('check')}</div><div class="xinfo"><b>${j.start.slice(11, 16)} · ${len}</b><span>${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB</span></div>
+        <button class="xi" data-a="xplay" aria-label="${t('play_clip')}">${icon('play')}</button><button class="xi bad" data-a="xdel" aria-label="${t('delete')}">${icon('delete-outline')}</button>
+        <button class="xgo" data-a="xsave" ${wait ? 'disabled' : ''}>${wait ? '<span class="spin"></span>' : icon(this.desktop ? 'download' : 'export-variant')}${t(this.desktop ? 'download' : 'save_phone')}</button>`];
+    }
+    return ['sel', `<button class="xt" data-a="xset:a"><span>${t('clip_start')}</span><b>${hms(X.a)}</b></button><button class="xt" data-a="xset:b"><span>${t('clip_end')}</span><b>${hms(X.b)}</b></button>
+      <div class="xl">${[1, 5, 10].map(n => `<button data-a="xlen:${n}" class="${X.len === n ? 'on' : ''}" aria-pressed="${X.len === n}">${n} ${t('min')}</button>`).join('')}</div>
+      <button class="xgo" data-a="xgo">${t('save')}</button>`];
+  }
+
+  xRender() {
+    const X = this.X;
+    if (!X || !this.xs) return;
+    const j = X.job, show = X.open && X.day === this.day && j?.state !== 'done';
+    this.xsel.hidden = !show;
+    if (show) {
+      this.xsel.style.left = `calc(${(X.a / 3600).toFixed(6)}px * var(--zw))`;
+      this.xsel.style.width = `calc(${((X.b - X.a) / 3600).toFixed(6)}px * var(--zw))`;
+      this.xf.style.width = j?.state === 'running' && j.seconds ? `${Math.min(100, j.done / j.seconds * 100)}%` : '0';
+    }
+    const box = this.desktop ? this.xbar : this.xs, other = this.desktop ? this.xs : this.xbar;
+    other.hidden = true;
+    this.app.classList.toggle('xo', X.open && !this.desktop);
+    if (!X.open) { box.hidden = true; return; }
+    const [k, html] = this.xHtml(), xc = box.querySelector('.xc');
+    xc.className = 'xc ' + k;
+    if (xc._h !== html) { xc.innerHTML = html; xc._h = html; }
+    box.hidden = false;
+  }
+
+  xBind() {
+    let d = null;
+    this.xsel.addEventListener('pointerdown', e => {
+      const h = e.target.closest('.xh');
+      if (!h) return;
+      e.stopPropagation();
+      try { h.setPointerCapture(e.pointerId); } catch (x) { }
+      d = { id: e.pointerId, x: e.clientX, h: h.dataset.h, v: this.X[h.dataset.h] };
+    });
+    this.xsel.addEventListener('pointermove', e => {
+      if (!d || e.pointerId !== d.id || !this.Z.w) return;
+      this.xSet(d.h, d.v + (e.clientX - d.x) / this.Z.w * 3600);
+    });
+    const up = e => { if (d && e.pointerId === d.id) d = null; };
+    this.xsel.addEventListener('pointerup', up);
+    this.xsel.addEventListener('pointercancel', up);
+    this.xsel.addEventListener('touchstart', e => { if (e.target.closest('.xh')) e.stopPropagation(); }, { passive: true });
+    const g = this.xs.querySelector('.xg'), xs = this.xs;
+    let s = null;
+    g.addEventListener('pointerdown', e => {
+      try { g.setPointerCapture(e.pointerId); } catch (x) { }
+      s = { id: e.pointerId, y: e.clientY, dy: 0 };
+      xs.classList.add('drag');
+    });
+    g.addEventListener('pointermove', e => {
+      if (!s || e.pointerId !== s.id) return;
+      s.dy = Math.max(0, e.clientY - s.y);
+      xs.style.transform = `translateY(${s.dy}px)`;
+    });
+    const end = e => {
+      if (!s || e.pointerId !== s.id) return;
+      const dy = s.dy;
+      s = null;
+      xs.classList.remove('drag');
+      if (dy > 70) return this.xClose();
+      xs.classList.add('shut');
+      xs.style.transform = '';
+      setTimeout(() => xs.classList.remove('shut'), 260);
+    };
+    g.addEventListener('pointerup', end);
+    g.addEventListener('pointercancel', end);
   }
 
   wake() {
@@ -662,14 +932,18 @@ class YooseePanel extends HTMLElement {
   async debug() {
     try {
       const { text } = await this.ws({ type: 'yoosee_cloud/debug' });
-      if (await this.save(new Blob([text], { type: 'text/plain' }), 'yoosee-debug', 'log')) this.toast(this.t('debug_ok'), 4000);
+      if (await this.save(new Blob([text], { type: 'text/plain' }), 'yoosee-debug', 'log') === null) return;
+      const b = this.shadowRoot.querySelector('.dbg');
+      b.classList.add('ok');
+      clearTimeout(this.dt);
+      this.dt = setTimeout(() => b.classList.remove('ok'), 2000);
     } catch (e) { this.toast(this.t('debug_err'), 4000); }
   }
 
   async save(blob, title, ext) {
     const d = new Date(), name = `${title}-${dkey(d)}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${ext}`.replace(/[\\/:*?"<>|\s]+/g, '_');
     const file = new File([blob], name, { type: blob.type });
-    if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); return false; } catch (e) { if (e?.name === 'AbortError') return false; } }
+    if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); return false; } catch (e) { if (e?.name === 'AbortError') return null; } }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob); a.download = name;
     document.body.append(a); a.click(); a.remove();

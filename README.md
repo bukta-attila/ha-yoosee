@@ -19,7 +19,8 @@ It speaks the same cloud and local protocols as the Yoosee mobile app, so you do
 - SD card playback with a draggable 24-hour timeline
 - One account, each camera as its own device and sub-entry
 - Local RTSP when the camera is reachable on the LAN, cloud otherwise
-- Sidebar panel for live view and playback
+- Save up to 30 minutes of a recording as MP4
+- Sidebar panel for live view, playback and clips
 
 ## Planned
 
@@ -56,4 +57,4 @@ Each camera is a sub-entry with its own settings (gear icon): live source (autom
 
 ## Without the sidebar panel
 
-The panel is optional. Live view works through each camera's `camera.*` entity in any Lovelace card. Playback is available over the websocket API with the `yoosee_cloud/days`, `yoosee_cloud/recordings`, and `yoosee_cloud/clip` commands, which return a signed, playable stream URL per segment.
+The panel is optional. Live view works through each camera's `camera.*` entity in any Lovelace card. Playback is available over the websocket API with the `yoosee_cloud/days`, `yoosee_cloud/recordings`, and `yoosee_cloud/clip` commands, which return a signed, playable stream URL per segment. Clips are saved with `yoosee_cloud/export`, `yoosee_cloud/export_status` (a signed download URL once done), and `yoosee_cloud/export_delete`.

@@ -28,9 +28,19 @@
   "play_err": "Nem sikerült lejátszani a felvételt",
   "snap_err": "Nem sikerült a pillanatkép",
   "snap_ok": "Pillanatkép mentve",
-  "debug": "Hibakeresés",
   "debug_get": "Debug napló letöltése",
-  "debug_hint": "Ha valami nem működik, próbáld újra, majd töltsd le ezt a fájlt, és csatold a GitHub issue-hoz. Csak a Yoosee integráció legutóbbi eseményei vannak benne, jelszó, azonosító, név és IP-cím nélkül.",
-  "debug_ok": "Debug napló mentve",
-  "debug_err": "A debug napló nem készült el"
+  "debug_err": "A debug napló nem készült el",
+  "save_clip": "Szakasz mentése",
+  "clip_start": "Kezdet",
+  "clip_end": "Vége",
+  "min": "perc",
+  "save": "Mentés",
+  "saving": "Mentés",
+  "cancel": "Megszakítás",
+  "save_phone": "Mentés a telefonra",
+  "download": "Letöltés",
+  "play_clip": "Lejátszás",
+  "delete": "Törlés",
+  "save_err": "Nem sikerült a mentés",
+  "save_busy": "Mentés folyamatban, a visszanézés szünetel"
 }

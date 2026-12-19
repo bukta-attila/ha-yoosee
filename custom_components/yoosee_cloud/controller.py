@@ -2,19 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import time
 from collections.abc import AsyncIterator
-from datetime import date
+from datetime import date, datetime, timedelta
+from pathlib import Path
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
-from . import local
+from . import export, local
 from .cloud_devices import DeviceListError, fetch_device_list, parse_device_password
 from .const import (
     CONF_ACCOUNT, CONF_ACCOUNT_PASSWORD, CONF_DEVICE_ID, CONF_LIVE, CONF_LOGIN_REGION, CONF_P2P, CONF_RTSP_PASSWORD,
-    CONF_SOURCE, DAYLIST_SEARCH_DAYS, DISCOVERY_TTL_S, IDLE_CALL_S, IDLE_CLIENT_S, KEYFRAME_TIMEOUT_S, LIST_TTL_PAST_S,
+    CONF_SOURCE, DAYLIST_SEARCH_DAYS, DISCOVERY_TTL_S, DOMAIN, EXPORT_TTL_S, IDLE_CALL_S, IDLE_CLIENT_S, KEYFRAME_TIMEOUT_S, LIST_TTL_PAST_S,
     LIST_TTL_TODAY_S, LIVE_AUDIO_WAIT_US, LIVE_GOP_MAX, LIVE_QUEUE, RTSP_FALLBACK_S, SOURCE_AUTO, SOURCE_CLOUD,
     SUBENTRY_CAMERA,
 )
@@ -167,6 +169,7 @@ class Controller:
         self.rtsp_lock = asyncio.Lock()
         self.rtsp_live = 0
         self._live_error: str | None = None
+        self.job: export.Export | None = None
 
     @property
     def name(self) -> str:
@@ -214,6 +217,10 @@ class Controller:
             _LOGGER.warning("camera %s: no picture over local RTSP, %s", self.dev_id,
                             "using the cloud" if self.source == SOURCE_AUTO else "will retry")
         self._rtsp_failed_at = time.monotonic()
+
+    @property
+    def exporting(self) -> bool:
+        return self.job is not None and self.job.state == "running"
 
     @property
     def live(self) -> bool:
@@ -346,6 +353,58 @@ class Controller:
             if self._active is me:
                 self._active = None
                 self.state = "ready" if self.client else "idle"
+
+    async def export(self, start: datetime, seconds: int) -> export.Export:
+        await self.export_drop()
+        parts = export.pieces(await self.recordings(start.date()), start, start + timedelta(seconds=seconds))
+        if not parts:
+            raise GwellError("no recording in range")
+        job = export.Export(secrets.token_hex(8), start, sum(p[2] for p in parts),
+                            Path(self.hass.config.path(f".{DOMAIN}")) / str(self.dev_id), parts)
+        self.job = job
+        job.task = self.entry.async_create_background_task(self.hass, self._export(job), "yoosee export")
+        return job
+
+    async def _export(self, job: export.Export) -> None:
+        files = []
+        try:
+            await asyncio.to_thread(export.reset_dir, job.dir)
+            base = 0
+            for i, (desc, off, dur) in enumerate(job.parts):
+                files.append(job.dir / f"{job.id}.{i}.mp4")
+                gen = self.stream(desc, off)
+                try:
+                    await export.write_part(self.ffmpeg, gen, files[-1], dur,
+                                            lambda s, b=base, d=dur: setattr(job, "done", b + min(s, d)))
+                finally:
+                    await gen.aclose()
+                base += dur
+            await export.join(self.ffmpeg, files, job.file)
+            job.size = (await asyncio.to_thread(job.file.stat)).st_size
+            job.done, job.state = job.seconds, "done"
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            _LOGGER.warning("camera %s: export failed: %s", self.dev_id, e)
+            job.state = "error"
+        finally:
+            for f in files + [job.file.with_suffix(".txt")]:
+                await asyncio.to_thread(f.unlink, True)
+        if job.state != "done":
+            return
+        await asyncio.sleep(EXPORT_TTL_S)
+        if self.job is job:
+            self.job = None
+        await asyncio.to_thread(job.file.unlink, True)
+
+    async def export_drop(self) -> None:
+        job, self.job = self.job, None
+        if job is None:
+            return
+        if job.task and not job.task.done():
+            job.task.cancel()
+            await asyncio.wait([job.task], timeout=10)
+        await asyncio.to_thread(job.file.unlink, True)
 
     async def rtsp_stream(self, url: str) -> AsyncIterator[bytes]:
         async with self.rtsp_lock:
@@ -500,6 +559,7 @@ class Controller:
         return key
 
     async def shutdown(self) -> None:
+        await self.export_drop()
         await self.stop_stream()
         await self.stop_live()
         if self._idle_task:

@@ -3,7 +3,8 @@ from __future__ import annotations
 import hmac
 import logging
 import secrets
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
+from urllib.parse import quote
 
 import voluptuous as vol
 from aiohttp import web
@@ -14,7 +15,7 @@ from homeassistant.components.http.auth import async_sign_path
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 
-from .const import DOMAIN, LIVE_URL, STREAM_URL, STREAM_URL_TTL_S
+from .const import DOMAIN, EXPORT_MAX_S, EXPORT_URL, LIVE_URL, STREAM_URL, STREAM_URL_TTL_S
 from .controller import Controller
 from .debug import debug_log
 from .gwell import fmp4, gute
@@ -129,7 +130,7 @@ def ws_clip(hass, connection, msg):
 @websocket_api.async_response
 async def ws_stop(hass, connection, msg):
     c = _ctrl(hass, msg.get("entry_id"), msg.get("device_id"))
-    if c:
+    if c and not c.exporting:
         await c.stop_stream()
     connection.send_result(msg["id"], {})
 
@@ -145,9 +146,60 @@ async def ws_debug(hass, connection, msg):
     connection.send_result(msg["id"], {"text": await debug_log(hass, c)})
 
 
+def _job(hass, connection, c: Controller) -> dict | None:
+    job = c.job
+    if job is None:
+        return None
+    out = job.as_dict()
+    if job.state == "done":
+        path = f"{EXPORT_URL}/{c.entry.entry_id}/{c.dev_id}/{job.id}"
+        out["url"] = async_sign_path(hass, path, timedelta(seconds=STREAM_URL_TTL_S),
+                                     refresh_token_id=connection.refresh_token_id)
+    return out
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/export", vol.Required("date"): str,
+                                  vol.Required("start"): vol.All(int, vol.Range(min=0, max=86399)),
+                                  vol.Required("seconds"): vol.All(int, vol.Range(min=1, max=EXPORT_MAX_S)),
+                                  **_TARGET})
+@websocket_api.async_response
+async def ws_export(hass, connection, msg):
+    c = _ctrl(hass, msg.get("entry_id"), msg.get("device_id"))
+    if c is None:
+        connection.send_error(msg["id"], "not_found", "no such camera")
+        return
+    try:
+        start = datetime.combine(date.fromisoformat(msg["date"]), time()) + timedelta(seconds=msg["start"])
+        await c.export(start, msg["seconds"])
+    except ValueError:
+        connection.send_error(msg["id"], "invalid_format", "date must be YYYY-MM-DD")
+        return
+    except (GwellError, LoginUnavailable, OSError) as e:
+        _err(connection, msg["id"], e)
+        return
+    connection.send_result(msg["id"], {"job": _job(hass, connection, c)})
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/export_status", **_TARGET})
+@callback
+def ws_export_status(hass, connection, msg):
+    c = _ctrl(hass, msg.get("entry_id"), msg.get("device_id"))
+    connection.send_result(msg["id"], {"job": _job(hass, connection, c) if c else None})
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/export_delete", **_TARGET})
+@websocket_api.async_response
+async def ws_export_delete(hass, connection, msg):
+    c = _ctrl(hass, msg.get("entry_id"), msg.get("device_id"))
+    if c:
+        await c.export_drop()
+    connection.send_result(msg["id"], {})
+
+
 @callback
 def async_register_ws(hass: HomeAssistant) -> None:
-    for cmd in (ws_cameras, ws_days, ws_recordings, ws_clip, ws_stop, ws_debug):
+    for cmd in (ws_cameras, ws_days, ws_recordings, ws_clip, ws_stop, ws_export, ws_export_status, ws_export_delete,
+                ws_debug):
         websocket_api.async_register_command(hass, cmd)
 
 
@@ -196,7 +248,25 @@ class StreamView(HomeAssistantView):
             return web.Response(status=400)
         if c is None:
             return web.Response(status=404)
+        if c.exporting:
+            return web.Response(status=409, text="export in progress")
         return await _serve(request, c.stream(desc, offset), "playback %s offset %d" % (name, offset))
+
+
+class ExportView(HomeAssistantView):
+    url = EXPORT_URL + "/{entry_id}/{device_id}/{job_id}"
+    name = f"api:{DOMAIN}:export"
+    requires_auth = True
+
+    async def get(self, request: web.Request, entry_id: str, device_id: str, job_id: str) -> web.StreamResponse:
+        c = _ctrl(request.app["hass"], entry_id, int(device_id)) if device_id.isdigit() else None
+        job = c and c.job
+        if not job or job.id != job_id or job.state != "done":
+            return web.Response(status=404)
+        name = "%s %s.mp4" % (c.name, job.start.strftime("%Y-%m-%d %H.%M"))
+        return web.FileResponse(job.file, headers={
+            "Content-Type": "video/mp4", "Cache-Control": "no-store",
+            "Content-Disposition": "attachment; filename*=UTF-8''%s" % quote(name)})
 
 
 class LiveView(HomeAssistantView):

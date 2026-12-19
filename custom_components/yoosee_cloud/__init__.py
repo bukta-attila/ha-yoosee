@@ -8,7 +8,7 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.core import HomeAssistant
 
-from .api import LiveView, StreamView, async_register_ws
+from .api import ExportView, LiveView, StreamView, async_register_ws
 from .const import (CONF_DEVICE_ID, CONF_DEVICES, CONF_LIVE, CONF_RTSP_PASSWORD, CONF_SIDEBAR, CONF_SOURCE, DOMAIN,
                     ENTRY_VERSION, PANEL_ELEMENT, PANEL_URL, PANEL_VERSION, SOURCE_AUTO, STATIC_URL, SUBENTRY_CAMERA)
 from .controller import Account, camera_subentries
@@ -47,6 +47,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await hass.http.async_register_static_paths([StaticPathConfig(STATIC_URL, str(_FRONTEND), False)])
         hass.http.register_view(StreamView())
         hass.http.register_view(LiveView())
+        hass.http.register_view(ExportView())
         async_register_ws(hass)
         hass.data[DOMAIN + "_http"] = True
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = Account(hass, entry)

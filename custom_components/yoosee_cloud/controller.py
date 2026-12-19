@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import struct
 import time
 from collections.abc import AsyncIterator
-from datetime import date, datetime, timedelta
+from contextlib import asynccontextmanager
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from homeassistant.config_entries import ConfigEntry
@@ -16,11 +18,11 @@ from . import export, local
 from .cloud_devices import DeviceListError, fetch_device_list, parse_device_password
 from .const import (
     CONF_ACCOUNT, CONF_ACCOUNT_PASSWORD, CONF_DEVICE_ID, CONF_LIVE, CONF_LOGIN_REGION, CONF_P2P, CONF_RTSP_PASSWORD,
-    CONF_SOURCE, DAYLIST_SEARCH_DAYS, DISCOVERY_TTL_S, DOMAIN, EXPORT_TTL_S, IDLE_CALL_S, IDLE_CLIENT_S, KEYFRAME_TIMEOUT_S, LIST_TTL_PAST_S,
+    CONF_SOURCE, DAYLIST_IOT_DAYS, DAYLIST_SEARCH_DAYS, DISCOVERY_TTL_S, DOMAIN, EXPORT_TTL_S, IDLE_CALL_S, IDLE_CLIENT_S, KEYFRAME_TIMEOUT_S, LIST_TTL_PAST_S,
     LIST_TTL_TODAY_S, LIVE_AUDIO_WAIT_US, LIVE_GOP_MAX, LIVE_QUEUE, RTSP_FALLBACK_S, SOURCE_AUTO, SOURCE_CLOUD,
     SUBENTRY_CAMERA,
 )
-from .gwell import gute
+from .gwell import gute, iot_playback
 from .gwell.audio import AacEncoder
 from .gwell.av import AudioUnit
 from .gwell.client import GwellClient, GwellError, SessionExpired
@@ -28,7 +30,7 @@ from .gwell.flv import FlvMuxer
 from .gwell.iot import is_iot_device
 from .gwell.iot_call import IotCall
 from .gwell.iot_session import IotAuthError, IotSession
-from .gwell.playback import Unsupported, stream_fmp4, stream_live
+from .gwell.playback import Unsupported, stream_fmp4, stream_live, units_fmp4
 from .login import LoginFailed, LoginUnavailable, account_from_dict, account_login, account_to_dict, load_app_keys
 
 _LOGGER = logging.getLogger(__name__)
@@ -115,24 +117,29 @@ class Account:
             await session.start()
         return session
 
-    async def iot_units(self, dev_id: int) -> AsyncIterator:
-        call = None
+    @asynccontextmanager
+    async def iot_session(self) -> AsyncIterator[IotSession]:
         self._iot_users += 1
         try:
             async with self._iot_lock:
                 if self._iot is None or not self._iot.alive:
                     self._iot = await self._iot_sign_in()
-            call = IotCall(self._iot, dev_id)
-            await call.open()
-            async for unit in call.units():
-                yield unit
+            yield self._iot
         finally:
-            if call:
-                await call.close()
             self._iot_users -= 1
             if not self._iot_users and self._iot:
                 self._iot.close()
                 self._iot = None
+
+    async def iot_units(self, dev_id: int, playback: bytes | None = None) -> AsyncIterator:
+        async with self.iot_session() as session:
+            call = IotCall(session, dev_id, playback)
+            try:
+                await call.open()
+                async for unit in call.units():
+                    yield unit
+            finally:
+                await call.close()
 
     async def release(self, keep: Controller) -> None:
         for c in self.cameras.values():
@@ -166,6 +173,7 @@ class Controller:
         self._gop: list[bytes] = []
         self._gop_size = 0
         self.keyframe: bytes | None = None
+        self.keyframe_codec = "h264"
         self.keyframe_seq = 0
         self.ffmpeg = "ffmpeg"
         self._rtsp_failed_at: float | None = None
@@ -233,8 +241,6 @@ class Controller:
         return any(c._active and not c._active.done() for c in self.hub.cameras.values())
 
     async def _client(self) -> GwellClient:
-        if self.is_iot:
-            raise GwellError("recordings of this camera type are not supported yet")
         self._last_use = time.monotonic()
         async with self._lock:
             if self.client and self.client.alive:
@@ -294,8 +300,13 @@ class Controller:
     async def days(self) -> list[date]:
         if (hit := self._cached("days", LIST_TTL_TODAY_S)) is not None:
             return hit
-        c = await self._client()
-        days = sorted(set(await c.day_list(dt_util.now().date(), DAYLIST_SEARCH_DAYS)))
+        today = dt_util.now().date()
+        if self.is_iot:
+            found = [datetime.fromtimestamp(r.start_ms / 1000, UTC).date() for r in await self._iot_records(
+                iot_playback.CMD_DATE_LIST, today - timedelta(days=DAYLIST_IOT_DAYS), today)]
+        else:
+            found = await (await self._client()).day_list(today, DAYLIST_SEARCH_DAYS)
+        days = sorted(set(found))
         self._cache["days"] = (time.monotonic(), days)
         _LOGGER.debug("recordings on %d days", len(days))
         return days
@@ -305,11 +316,21 @@ class Controller:
         ttl = LIST_TTL_TODAY_S if day >= dt_util.now().date() else LIST_TTL_PAST_S
         if (hit := self._cached(key, ttl)) is not None:
             return hit
-        c = await self._client()
-        recs = sorted(await c.record_list(day), key=lambda r: r.start)
+        if self.is_iot:
+            found = [gute.Recording(dt_util.as_local(datetime.fromtimestamp(r.start_ms / 1000, UTC)).replace(tzinfo=None),
+                                    r.duration_ms // 1000, r.rec_type, struct.pack("<Q", r.start_ms))
+                     for r in await self._iot_records(iot_playback.CMD_LIST, day, day)]
+        else:
+            found = await (await self._client()).record_list(day)
+        recs = sorted(found, key=lambda r: r.start)
         self._cache[key] = (time.monotonic(), recs)
         _LOGGER.debug("%d recordings on %s", len(recs), day)
         return recs
+
+    async def _iot_records(self, cmd: int, first: date, last: date) -> list[iot_playback.Record]:
+        start, end = (int(dt_util.start_of_local_day(d).timestamp() * 1000) for d in (first, last + timedelta(days=1)))
+        async with self.hub.iot_session() as session:
+            return await session.records(self.dev_id, cmd, start, end)
 
     async def stop_stream(self, old: asyncio.Task | None = None) -> None:
         old = old or self._active
@@ -344,9 +365,13 @@ class Controller:
                 await self.stop_stream(old)
             for c in self.hub.cameras.values():
                 await c.stop_live()
-            media = await self._media()
+            if self.is_iot:
+                file_ms, = struct.unpack("<Q", descriptor)
+                param = iot_playback.build_playback_param(file_ms, file_ms + offset_s * 1000)
+                gen = units_fmp4(self.hub.iot_units(self.dev_id, param), offset_s, self.ffmpeg)
+            else:
+                gen = stream_fmp4(await self._media(), descriptor, offset_s, ffmpeg=self.ffmpeg)
             self.state = "streaming"
-            gen = stream_fmp4(media, descriptor, offset_s, ffmpeg=self.ffmpeg)
             try:
                 async for chunk in gen:
                     self._last_use = time.monotonic()
@@ -516,7 +541,8 @@ class Controller:
                             if key is None:
                                 self._head = mux.head
                             elif key:
-                                self.keyframe = u.data
+                                self.keyframe = b"".join(b"\0\0\0\1" + n for n in mux.params) + u.data
+                                self.keyframe_codec = u.codec
                                 if self._live_error:
                                     _LOGGER.info("camera %s: live view works again", self.name)
                                 self._live_error = None
@@ -524,7 +550,7 @@ class Controller:
                             self._emit(data, key)
                     pending.clear()
                     if mux.unsupported:
-                        raise Unsupported(f"video format {mux.unsupported} is not supported")
+                        raise Unsupported(mux.unsupported)
             finally:
                 await gen.aclose()
                 if enc:

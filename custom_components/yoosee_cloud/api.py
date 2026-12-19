@@ -46,6 +46,13 @@ def live_url(hass: HomeAssistant, c: Controller) -> str:
     return f"{scheme}://127.0.0.1:{api.port}{LIVE_URL}/{c.entry.entry_id}/{c.dev_id}?auth={LIVE_TOKEN}"
 
 
+def _descriptor(c: Controller, name: str) -> bytes:
+    desc = bytes.fromhex(name)
+    if not c.is_iot or len(desc) != gute.DESCRIPTOR_LEN:
+        gute.parse_descriptor(desc)
+    return desc
+
+
 def _hms(t) -> str:
     return "%02d:%02d:%02d" % (t.hour, t.minute, t.second)
 
@@ -112,13 +119,13 @@ async def ws_recordings(hass, connection, msg):
 @callback
 def ws_clip(hass, connection, msg):
     c = _ctrl(hass, msg.get("entry_id"), msg.get("device_id"))
-    try:
-        gute.parse_descriptor(bytes.fromhex(msg["name"]))
-    except ValueError:
-        connection.send_error(msg["id"], "invalid_format", "bad recording name")
-        return
     if c is None:
         connection.send_error(msg["id"], "not_found", "no such camera")
+        return
+    try:
+        _descriptor(c, msg["name"])
+    except ValueError:
+        connection.send_error(msg["id"], "invalid_format", "bad recording name")
         return
     path = f"{STREAM_URL}/{c.entry.entry_id}/{c.dev_id}/{msg['name']}?offset={msg['offset']}"
     url = async_sign_path(hass, path, timedelta(seconds=STREAM_URL_TTL_S),
@@ -135,10 +142,11 @@ async def ws_stop(hass, connection, msg):
     connection.send_result(msg["id"], {})
 
 
-@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/note", vol.Required("text"): vol.All(str, vol.Length(max=500))})
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/note", vol.Required("text"): vol.All(str, vol.Length(max=500)), **_TARGET})
 @callback
 def ws_note(hass, connection, msg):
-    _LOGGER.debug("browser: %s", msg["text"])
+    c = _ctrl(hass, msg.get("entry_id"), msg["device_id"]) if "device_id" in msg else None
+    _LOGGER.debug("browser: %s%s", f"{c.dev_id} " if c else "", msg["text"])
     connection.send_result(msg["id"])
 
 
@@ -244,8 +252,7 @@ class StreamView(HomeAssistantView):
         hass = request.app["hass"]
         try:
             c = _ctrl(hass, entry_id, int(device_id))
-            desc = bytes.fromhex(name)
-            gute.parse_descriptor(desc)
+            desc = c and _descriptor(c, name)
             offset = max(0, min(86400, int(request.query.get("offset", "0"))))
         except ValueError:
             return web.Response(status=400)

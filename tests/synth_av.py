@@ -10,6 +10,7 @@ FRAME_US = 1_000_000 // FPS
 AUDIO_STEP_US = 20000
 AUDIO_SLICE = b"\x3c" + bytes(31)
 AUD = b"\x00\x00\x00\x01\x09"
+HEVC_AUD = b"\x00\x00\x00\x01\x46\x01"
 HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 
 
@@ -23,9 +24,21 @@ def h264_units(seconds: int = 12, size: str = "1280x720") -> tuple[bytes, ...]:
     return tuple(p[1:] for p in r.stdout.split(AUD) if p)
 
 
-def frame(video: bytes, pts_us: int, slices: tuple[bytes, ...] = (AUDIO_SLICE,), pts2_us: int | None = None) -> bytes:
+@functools.lru_cache(maxsize=None)
+def hevc_units(seconds: int = 6, size: str = "1920x1080") -> tuple[bytes, ...]:
+    r = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate={FPS}:duration={seconds}",
+         "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-x265-params",
+         f"aud=1:repeat-headers=1:keyint={FPS * 2}:min-keyint={FPS * 2}:scenecut=0:bframes=0:log-level=error",
+         "-f", "hevc", "-"],
+        capture_output=True, check=True, timeout=120)
+    return tuple(HEVC_AUD + p for p in r.stdout.split(HEVC_AUD) if p)
+
+
+def frame(video: bytes, pts_us: int, slices: tuple[bytes, ...] = (AUDIO_SLICE,), pts2_us: int | None = None,
+          version: int = 0) -> bytes:
     pts2 = pts_us if pts2_us is None else pts2_us
-    head = MAGIC + struct.pack("<BBHIqq", 0, 0, len(slices), len(video), pts_us, pts2)
+    head = MAGIC + struct.pack("<BBHIqq", version, 0, len(slices), len(video), pts_us, pts2)
     return head + struct.pack("<%dH" % len(slices), *map(len, slices)) + b"".join(slices) + video
 
 

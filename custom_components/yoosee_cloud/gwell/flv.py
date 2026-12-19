@@ -5,7 +5,7 @@ from collections.abc import Iterator
 
 from .audio import AAC_CONFIG
 from .av import VideoUnit
-from .fmp4 import NAL_AUD, NAL_PPS, NAL_SPS, TIMESCALE, Timeline, avc_config, sps_dimensions, split_nals
+from .fmp4 import PARAMETER_SETS, TIMESCALE, VideoMuxer, avc_config, hevc_config, video_dimensions
 
 FILE_HEADER = b"FLV\x01\x01\x00\x00\x00\x09" + bytes(4)
 FILE_HEADER_AV = b"FLV\x01\x05\x00\x00\x00\x09" + bytes(4)
@@ -13,6 +13,10 @@ TAG_AUDIO = 8
 TAG_VIDEO = 9
 TAG_SCRIPT = 18
 CODEC_H264 = 7
+CODEC_HEVC = b"hvc1"
+EX_HEADER = 0x80
+EX_SEQUENCE_START = 0
+EX_CODED_FRAMES_X = 3
 CODEC_AAC = 10
 AAC_HEAD = 0xAF
 
@@ -28,8 +32,8 @@ def _amf_str(s: str) -> bytes:
     return struct.pack(">H", len(b)) + b
 
 
-def metadata(width: int, height: int, audio: bool = False) -> bytes:
-    props = {"videocodecid": float(CODEC_H264), "width": float(width), "height": float(height)}
+def metadata(width: int, height: int, codec: int, audio: bool = False) -> bytes:
+    props = {"videocodecid": float(codec), "width": float(width), "height": float(height)}
     if audio:
         props["audiocodecid"] = float(CODEC_AAC)
     body = (b"\x02" + _amf_str("onMetaData") + b"\x08" + struct.pack(">I", len(props))
@@ -37,36 +41,41 @@ def metadata(width: int, height: int, audio: bool = False) -> bytes:
     return tag(TAG_SCRIPT, 0, body)
 
 
-class FlvMuxer(Timeline):
+class FlvMuxer(VideoMuxer):
 
     def __init__(self) -> None:
         super().__init__()
         self.audio = False
-        self.params: tuple[bytes, bytes] | None = None
         self.head: bytes | None = None
-        self.unsupported: str | None = None
 
     def feed(self, unit: VideoUnit) -> Iterator[tuple[bytes, bool | None]]:
-        if unit.codec != "h264":
+        if unit.codec not in PARAMETER_SETS:
             self.unsupported = unit.codec
             return
-        nals = split_nals(unit.data)
-        sps = next((n for n in nals if n[0] & 0x1F == NAL_SPS), None)
-        pps = next((n for n in nals if n[0] & 0x1F == NAL_PPS), None)
-        if self.params is None and not (unit.keyframe and sps and pps):
+        params, body = self._split(unit)
+        if self.params is None and not (unit.keyframe and params):
+            return
+        hevc = unit.codec == "hevc"
+        if hevc and not body:
             return
         ts = self._dts(unit.pts) * 1000 // TIMESCALE
-        if sps and pps and (sps, pps) != self.params:
-            self.params = (sps, pps)
-            seq = tag(TAG_VIDEO, ts, bytes((0x10 | CODEC_H264, 0, 0, 0, 0)) + avc_config(sps, pps))
+        if params and params != self.params:
+            self.params = params
+            if hevc:
+                codec = int.from_bytes(CODEC_HEVC, "big")
+                config = bytes((EX_HEADER | 0x10 | EX_SEQUENCE_START,)) + CODEC_HEVC + hevc_config(params)
+            else:
+                codec = CODEC_H264
+                config = bytes((0x10 | CODEC_H264, 0, 0, 0, 0)) + avc_config(*params)
+            seq = tag(TAG_VIDEO, ts, config)
             first = self.head is None
-            self.head = ((FILE_HEADER_AV if self.audio else FILE_HEADER) + metadata(*sps_dimensions(sps), self.audio)
+            self.head = ((FILE_HEADER_AV if self.audio else FILE_HEADER) + metadata(*video_dimensions(params), codec, self.audio)
                          + seq + (tag(TAG_AUDIO, ts, bytes((AAC_HEAD, 0)) + AAC_CONFIG) if self.audio else b""))
             yield (self.head if first else seq), None
-        body = b"".join(struct.pack(">I", len(n)) + n for n in nals if n[0] & 0x1F not in (NAL_SPS, NAL_PPS, NAL_AUD))
         if body:
-            frame = (0x10 if unit.keyframe else 0x20) | CODEC_H264
-            yield tag(TAG_VIDEO, ts, bytes((frame, 1, 0, 0, 0)) + body), unit.keyframe
+            frame = 0x10 if unit.keyframe else 0x20
+            head = bytes((EX_HEADER | frame | EX_CODED_FRAMES_X,)) + CODEC_HEVC if hevc else bytes((frame | CODEC_H264, 1, 0, 0, 0))
+            yield tag(TAG_VIDEO, ts, head + body), unit.keyframe
 
     def feed_audio(self, pts_us: int, aac: bytes) -> bytes | None:
         if not self.audio or self.head is None or pts_us < self._origin_us:

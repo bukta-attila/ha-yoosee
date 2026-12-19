@@ -2,7 +2,7 @@ import asyncio
 import sys
 import types
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 import _support
@@ -23,6 +23,9 @@ def _stub_homeassistant():
     ce.ConfigEntry = object
     core.HomeAssistant = object
     dt.now = lambda: datetime(2026, 11, 17, 12, 0)
+    zone = timezone(timedelta(hours=-5))
+    dt.start_of_local_day = lambda d: datetime.combine(d, time(), zone)
+    dt.as_local = lambda t: t.astimezone(zone)
     util.dt = dt
     for name, mod in (("homeassistant", ha), ("homeassistant.config_entries", ce), ("homeassistant.core", core),
                       ("homeassistant.util", util), ("homeassistant.util.dt", dt)):

@@ -25,6 +25,7 @@ FT_CALLING = 0xA4
 FT_CALL_ERROR = 0xA5
 FT_INIT_INFO = 0xA6
 FT_INNER = 0xB9
+FT_RECEIPT = 0xBA
 
 OPT_COMPRESSED = 1
 OPT_STATIC = 1 << 16
@@ -50,6 +51,8 @@ INIT_TAIL = bytes.fromhex("010000008008")
 NAT_UNKNOWN = 4
 CALL_FLAGS = 0x0581
 CALL_LIVE = 1
+CALL_PLAYBACK = 2
+PLAYBACK_DEFINITION = 0x40
 INNER_HANGUP = 0
 INNER_ENDINGS = (0, 2, 3, 4, 9)
 HANGUP_CODE = 0x4E22
@@ -279,10 +282,11 @@ def _ip(b: bytes, offset: int) -> str:
 
 
 def build_calling(session_id: int, key: RC5, seq: int, *, link_id: int, tid: int, device_id: int, ip: str, port: int,
-                  mtp_key: bytes, stream_id: int, param: bytes, rand=os.urandom) -> bytes:
+                  mtp_key: bytes, stream_id: int, conn_type: int, param: bytes, rand=os.urandom) -> bytes:
+    definition = param[0] | (PLAYBACK_DEFINITION if conn_type == CALL_PLAYBACK else 0)
     body = (struct.pack("<HHIQQ", CALL_FLAGS, 0, link_id, tid, device_id & _M64)
             + struct.pack("<6H4x4s16x", 0, 1, 0, port, 0, 0, ipaddress.IPv4Address(ip).packed) + bytes(0x24)
-            + mtp_key + struct.pack("<4I", 0, stream_id, CALL_LIVE, 1) + param + param[:1])
+            + mtp_key + struct.pack("<4I", 0, stream_id, conn_type, 1) + param + bytes((definition,)))
     return _seal(_plain(MAGIC_SESSION, FT_CALLING, session_id, seq, OPT_SESSION | OPT_NEED_ACK | _salt(rand), body), key)
 
 
@@ -304,10 +308,14 @@ def parse_call_error(body: bytes) -> tuple[int, int]:
     return struct.unpack_from("<Q", body, 0x10)[0], struct.unpack_from("<H", body, 0x1C)[0]
 
 
+def build_message(session_id: int, key: RC5, seq: int, body: bytes, ftype: int = FT_INNER, rand=os.urandom) -> bytes:
+    return _seal(_plain(MAGIC_SESSION, ftype, session_id, seq, OPT_SESSION | OPT_NEED_ACK | _salt(rand), body), key)
+
+
 def build_hangup(session_id: int, key: RC5, seq: int, *, link_id: int, tid: int, device_id: int, rand=os.urandom) -> bytes:
     body = (struct.pack("<IQQ", 1, device_id & _M64, tid) + rand(4) + bytes(4)
             + struct.pack("<4I", INNER_HANGUP, link_id, link_id, HANGUP_CODE) + bytes(8))
-    return _seal(_plain(MAGIC_SESSION, FT_INNER, session_id, seq, OPT_SESSION | OPT_NEED_ACK | _salt(rand), body), key)
+    return build_message(session_id, key, seq, body, rand=rand)
 
 
 def parse_inner(body: bytes) -> tuple[int, int, int] | None:

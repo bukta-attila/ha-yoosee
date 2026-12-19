@@ -34,8 +34,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         async_add_entities([YooseeCamera(c)], config_subentry_id=sid)
 
 
-async def to_jpeg(ffmpeg: str, h264: bytes) -> bytes | None:
-    return await jpeg(ffmpeg, ["-f", "h264", "-i", "pipe:0"], h264)
+async def to_jpeg(ffmpeg: str, codec: str, picture: bytes) -> bytes | None:
+    return await jpeg(ffmpeg, ["-f", codec, "-i", "pipe:0"], picture)
 
 
 class YooseeCamera(Camera):
@@ -67,6 +67,9 @@ class YooseeCamera(Camera):
         return live_url(self.hass, self._ctrl)
 
     async def async_create_stream(self) -> Stream | None:
+        if self.stream and not self.stream.available:
+            for output in self.stream.outputs().values():
+                await self.stream.remove_provider(output)
         token = _HA_STREAM.set(True)
         try:
             return await super().async_create_stream()
@@ -102,7 +105,7 @@ class YooseeCamera(Camera):
             except (GwellError, LoginUnavailable, OSError) as e:
                 _LOGGER.debug("snapshot failed: %s", e)
                 return self._image
-            if key and (image := await to_jpeg(get_ffmpeg_manager(self.hass).binary, key)):
+            if key and (image := await to_jpeg(get_ffmpeg_manager(self.hass).binary, c.keyframe_codec, key)):
                 self._log_source("cloud")
                 self._image, self._image_at, self._image_seq = image, time.monotonic(), c.keyframe_seq
             else:

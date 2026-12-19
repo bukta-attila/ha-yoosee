@@ -20,13 +20,14 @@ SUB_FILE_SWITCHED = 10
 AUDIO_WAIT_US = 1_500_000
 
 
-class Unsupported(Exception):
-    pass
+class Unsupported(GwellError):
+
+    def __init__(self, codec: str) -> None:
+        super().__init__(f"video format {codec} is not supported")
 
 
-async def stream_fmp4(media: MediaSession, descriptor: bytes, offset_s: int = 0, *, ffmpeg: str | None = None,
-                      idle_timeout: float = IDLE_TIMEOUT_S,
-                      marker_timeout: float = MARKER_TIMEOUT_S) -> AsyncIterator[bytes]:
+def stream_fmp4(media: MediaSession, descriptor: bytes, offset_s: int = 0, *, ffmpeg: str | None = None,
+                idle_timeout: float = IDLE_TIMEOUT_S, marker_timeout: float = MARKER_TIMEOUT_S) -> AsyncIterator[bytes]:
     switched = seek_sent = offset_s == 0
 
     def gate(ud) -> bool:
@@ -42,12 +43,15 @@ async def stream_fmp4(media: MediaSession, descriptor: bytes, offset_s: int = 0,
             media.switch_file(descriptor, offset_s)
         return False
 
+    return units_fmp4(_pump(media, lambda: media.open_playback(descriptor), idle_timeout, gate, marker_timeout,
+                            "%s offset %d" % (descriptor.hex(), offset_s), bool(ffmpeg)), offset_s, ffmpeg)
+
+
+async def units_fmp4(gen: AsyncIterator[VideoUnit | AudioUnit], offset_s: int, ffmpeg: str | None) -> AsyncIterator[bytes]:
     mux = Fmp4Muxer(start_s=offset_s)
     enc = None
     pending: list[VideoUnit] = []
     out: list[bytes] = []
-    gen = _pump(media, lambda: media.open_playback(descriptor), idle_timeout, gate, marker_timeout,
-                "%s offset %d" % (descriptor.hex(), offset_s), bool(ffmpeg))
     try:
         async for unit in gen:
             if isinstance(unit, AudioUnit):

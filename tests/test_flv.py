@@ -7,7 +7,7 @@ import unittest
 import _support
 from gwell import audio, av, flv
 from synth_av import HAVE_FFMPEG, amr_frames, av_blob
-from test_fmp4 import units
+from test_fmp4 import hevc_video_units, separate_sets, units
 
 
 def tags(buf):
@@ -60,6 +60,30 @@ class FlvTest(unittest.TestCase):
                             "-frames:v", "1", "-f", "image2", "-c:v", "mjpeg", "pipe:1"],
                            input=key, capture_output=True, timeout=60)
         self.assertEqual(r.stdout[:2], b"\xff\xd8")
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg not installed")
+class HevcTest(unittest.TestCase):
+    def mux(self, units):
+        m = flv.FlvMuxer()
+        return [it for u in units for it in m.feed(u)]
+
+    def test_enhanced_flv_decodes(self):
+        items = self.mux(hevc_video_units())
+        out = b"".join(d for d, _ in items)
+        ts, end = tags(out)
+        self.assertEqual(end, len(out))
+        self.assertIn(b"videocodecid\x00" + struct.pack(">d", 0x68766331), ts[0][2])
+        self.assertEqual(ts[1][2][:5], b"\x90hvc1")
+        self.assertEqual({t[2][:5] for t in ts[2:]}, {b"\x93hvc1", b"\xa3hvc1"})
+        r = subprocess.run(["ffprobe", "-v", "error", "-f", "flv", "-i", "pipe:0", "-count_frames", "-show_entries",
+                            "stream=codec_name,width,height,nb_read_frames", "-of", "csv=p=0"],
+                           input=out, capture_output=True, timeout=60)
+        self.assertEqual((r.stdout.strip(), r.stderr), (b"hevc,1920,1080,90", b""))
+
+    def test_parameter_sets_in_separate_units(self):
+        units = hevc_video_units()
+        self.assertEqual(self.mux(separate_sets(units)), self.mux(units))
 
 
 async def encode(chunks):

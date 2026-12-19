@@ -8,7 +8,7 @@ import struct
 import time
 from dataclasses import replace
 
-from . import iot
+from . import iot, iot_playback
 from .client import GwellError
 from .cloud import P2PAccount
 from .crypto import RC5
@@ -27,6 +27,7 @@ HEARTBEAT_RESEND_S = 2.0
 HEARTBEAT_TIMEOUT_S = 20.0
 HEARTBEAT_INTERVAL_S = 50
 CALL_TIMEOUT_S = 6.0
+QUERY_TIMEOUT_S = 10.0
 AUTH_CODES = (1, 4)
 
 
@@ -57,6 +58,8 @@ class IotSession(asyncio.DatagramProtocol):
         self.srv_id = 0
         self.calls: dict[int, object] = {}
         self._call_lock = asyncio.Lock()
+        self._queries: dict[int, asyncio.Queue[iot_playback.Message]] = {}
+        self._query_lock = asyncio.Lock()
         self._ip = ""
         self._port = 0
         self.heartbeat_interval = HEARTBEAT_INTERVAL_S
@@ -84,6 +87,48 @@ class IotSession(asyncio.DatagramProtocol):
         if self.alive:
             self.sendto(iot.build_hangup(self._session_id, self._key, self._next_seq(), link_id=link_id, tid=self._tid,
                                          device_id=device_id), self._server)
+
+    async def records(self, device_id: int, cmd: int, start_ms: int, end_ms: int) -> list[iot_playback.Record]:
+        found = []
+        page, pages = 0, 1
+        while page < pages:
+            try:
+                packages = await self._query(device_id, cmd, iot_playback.build_list_request(cmd, start_ms, end_ms, page))
+            except ValueError as e:
+                raise IotError(f"unreadable {iot_playback.CMD_NAMES[cmd]} ({e})") from e
+            pages = packages[-1].total_pages
+            for package in packages:
+                found += package.records
+            page += 1
+        return found
+
+    async def _query(self, device_id: int, cmd: int, payload: bytes) -> list[iot_playback.RecordPage]:
+        seq = self._next_seq()
+        msg_id = seq & 0x7FFFFFFF
+        name = iot_playback.CMD_NAMES[cmd]
+        wire = iot.build_message(self._session_id, self._key, seq, iot_playback.build_passthrough_body(
+            device_id, self._tid, msg_id, iot_playback.build_msg(cmd, msg_id, payload)))
+        queue = self._queries[msg_id] = asyncio.Queue()
+        packages: dict[int, iot_playback.RecordPage] = {}
+        _LOGGER.debug("asking for the %s, message %d, %s", name, msg_id, payload.hex())
+        try:
+            async with self._query_lock:
+                await self._request(wire, [self._server], iot.FT_INNER, seq, CALL_TIMEOUT_S, ack_only=True)
+            while iot_playback.LAST_PACKAGE not in packages:
+                try:
+                    message = await asyncio.wait_for(queue.get(), QUERY_TIMEOUT_S)
+                except TimeoutError:
+                    raise IotError(f"camera did not send the {name}") from None
+                if message.cmd == iot_playback.CMD_ERROR:
+                    code = int.from_bytes(message.payload[:8], "little")
+                    raise IotError(f"camera refused to send the {name} (code {code})")
+                package = iot_playback.parse_list(message.payload)
+                _LOGGER.debug("%s: page %d of %d, package %d, %d entries", name, package.page, package.total_pages,
+                              package.pkg_index, len(package.records))
+                packages[package.pkg_index] = package
+        finally:
+            del self._queries[msg_id]
+        return list(packages.values())
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
@@ -245,11 +290,23 @@ class IotSession(asyncio.DatagramProtocol):
                 for call in list(self.calls.values()):
                     if call.device_id == device_id:
                         call.on_error(code)
+            elif message := iot_playback.parse_passthrough(frame.body):
+                self._on_passthrough(message)
             elif (inner := iot.parse_inner(frame.body)) and inner[0] in iot.INNER_ENDINGS:
                 if call := self.calls.get(inner[1]):
                     call.fail(IotError(f"camera ended the call (reason {inner[0]}, code {inner[2]})"))
         except (ValueError, IndexError, struct.error) as e:
             _LOGGER.debug("unreadable IoTVideo call frame 0x%02x, %d bytes (%s)", frame.type, len(frame.body), e)
+
+    def _on_passthrough(self, passthrough: iot_playback.Passthrough) -> None:
+        self.sendto(iot.build_message(self._session_id, self._key, self._next_seq(),
+                                      iot_playback.build_receipt_body(passthrough), iot.FT_RECEIPT), self._server)
+        message = iot_playback.parse_msg(passthrough.message)
+        queue = self._queries.get(message.msg_id)
+        _LOGGER.debug("camera message %d %s, id %d, %d bytes%s", message.cmd, iot_playback.CMD_NAMES.get(message.cmd, ""),
+                      message.msg_id, len(message.payload), "" if queue else ", not expected")
+        if queue:
+            queue.put_nowait(message)
 
 
 def _now_ms() -> int:

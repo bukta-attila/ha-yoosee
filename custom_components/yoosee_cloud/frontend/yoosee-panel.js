@@ -967,4 +967,9 @@ class YooseePanel extends HTMLElement {
   }
 }
 
-customElements.define('yoosee-cloud-panel', YooseePanel);
+if (customElements.get('yoosee-cloud-panel') && sessionStorage.yooseePanel !== import.meta.url) {
+  sessionStorage.yooseePanel = import.meta.url;
+  location.reload();
+} else {
+  customElements.define('yoosee-cloud-panel', YooseePanel);
+}

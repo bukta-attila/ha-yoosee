@@ -83,12 +83,20 @@ class FakeServer(asyncio.DatagramProtocol):
             self.send(addr, f.magic, f.type, f.peer_id, f.seq, iot.OPT_SESSION | iot.OPT_ACK, bytes(8))
             for i, message in enumerate(self.camera.answer(request.message)):
                 body = iot_playback.PASSTHROUGH.pack(0, request.src, request.dst, 500 + i, len(message)) + message
-                self.send(addr, f.magic, iot.FT_INNER, f.peer_id, 600 + i, iot.OPT_SESSION | iot.OPT_NEED_ACK, body)
+                opt = iot.OPT_SESSION | iot.OPT_NEED_ACK
+                if iot.HEADER_LEN + len(body) > iot.MTU:
+                    opt, body = opt | iot.OPT_COMPRESSED | len(body) << 1, qlz_literals(body)
+                self.send(addr, f.magic, iot.FT_INNER, f.peer_id, 600 + i, opt, body)
         elif f.type == iot.FT_RECEIPT:
             self.receipts.append(iot_playback.parse_passthrough(f.body).msg_id)
         elif f.type == iot.FT_INNER:
             self.camera.hung_up = iot.parse_inner(f.body)
             self.camera.stop()
+
+
+def qlz_literals(data):
+    out = b"".join(struct.pack("<I", 1 << 31) + data[i:i + 31] for i in range(0, len(data), 31))
+    return struct.pack("<BII", 0x4B, 9 + len(out), len(data)) + out
 
 
 def stream_message(cmd, payload):
@@ -104,8 +112,9 @@ def record_list(version, page, pages, pkg, records):
 
 class FakeCamera:
     def __init__(self, stream, *, wait_for_kick=False, reject=False, drop_every=0, days=(), records=(), list_error=0,
-                 play_error=0):
+                 play_error=0, package=30):
         self.days, self.records, self.list_error, self.play_error = days, records, list_error, play_error
+        self.package = package
         self.played = self.called = None
         self.requests = []
         self.source, self.wait_for_kick, self.reject, self.drop_every = stream, wait_for_kick, reject, drop_every
@@ -130,7 +139,7 @@ class FakeCamera:
         entries = [(d, 0) for d in self.days] if cmd == iot_playback.CMD_DATE_LIST else self.records
         entries = [e for e in entries if start <= e[0] < end]
         pages, entries = -(-len(entries) // count), entries[page * count:(page + 1) * count]
-        parts = [entries[:30], entries[30:]] if len(entries) > 30 else [entries]
+        parts = [entries[:self.package], entries[self.package:]] if len(entries) > self.package else [entries]
         return [iot_playback.build_msg(cmd, msg_id, record_list(
             version, page, pages, iot_playback.LAST_PACKAGE if i == len(parts) - 1 else i, part))
             for i, part in enumerate(parts)]

@@ -252,6 +252,10 @@ class YooseePanel extends HTMLElement {
     this.csel.hidden = this.cams.length < 2;
     this.h1.hidden = !this.csel.hidden;
     this.note('panel opened', innerWidth + 'x' + innerHeight, navigator.userAgent);
+    const MS = window.ManagedMediaSource || window.MediaSource, v = document.createElement('video');
+    const can = c => `${c} ${MS ? MS.isTypeSupported(`video/mp4; codecs="${c}"`) : v.canPlayType(`video/mp4; codecs="${c}"`) || 'no'}`;
+    const rtc = new Set(window.RTCRtpReceiver?.getCapabilities?.('video')?.codecs.map(c => c.mimeType.split('/')[1]));
+    this.note('browser can play:', MS ? 'mse' : 'video tag', ['hvc1.1.6.L153.B0', 'hev1.1.6.L153.B0', 'avc1.42E01E'].map(can).join(', ') + ', webrtc', [...rtc].join(' ') || 'none');
     this.use(this.cams[0]);
   }
 
@@ -411,9 +415,13 @@ class YooseePanel extends HTMLElement {
 
   hlsWait(el, ent) {
     if (!customElements.get(el.localName)) window.loadCardHelpers?.().then(x => x.createCardElement({ type: 'picture-entity', entity: ent })).catch(() => { });
-    const arm = n => { clearTimeout(this.lto); this.lto = setTimeout(() => this.liveFail(`no picture from the stream player in ${n} s`), n * 1000); };
+    const arm = n => { clearTimeout(this.lto); this.lto = setTimeout(() => this.liveFail(`no picture from the stream player in ${n} s, ${el.shadowRoot?.querySelector('ha-alert')?.textContent.trim() || 'no error shown'}`), n * 1000); };
     arm(20);
-    el.addEventListener('streams', e => { if (this.alt === el && !e.detail.hasVideo && !hevc()) this.liveFail('the stream player cannot show hevc', 'no_codec'); });
+    el.addEventListener('streams', e => {
+      if (this.alt !== el) return;
+      this.note('stream player streams: video', e.detail.hasVideo, 'audio', e.detail.hasAudio);
+      if (!e.detail.hasVideo && !hevc()) this.liveFail('the stream player cannot show hevc', 'no_codec');
+    });
     el.addEventListener('load', () => {
       if (this.alt !== el || this.liveOk) return;
       const v = el.shadowRoot.querySelector('video');

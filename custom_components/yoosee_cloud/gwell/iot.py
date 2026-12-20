@@ -156,7 +156,7 @@ def _seal(f: bytearray, session_key: RC5 | None = None) -> bytes:
     return bytes(f)
 
 
-def decode(wire: bytes, session_key: RC5 | None = None) -> Frame:
+def unseal(wire: bytes, session_key: RC5 | None = None) -> bytearray:
     if (len(wire) < HEADER_LEN or wire[0] not in (MAGIC, MAGIC_SESSION)
             or struct.unpack_from("<H", wire, 2)[0] != len(wire) or _sealed_len(wire) < 0):
         raise ValueError("not an IoTVideo frame")
@@ -167,6 +167,11 @@ def decode(wire: bytes, session_key: RC5 | None = None) -> Frame:
         f[4:12] = _BASE.decrypt_block(bytes(f[4:12]))
         f[0x0C:0x14] = key.decrypt_block(bytes(f[0x0C:0x14]))
         f[HEADER_LEN:end] = key.decrypt_ecb(bytes(f[HEADER_LEN:end]))
+    return f
+
+
+def decode(wire: bytes, session_key: RC5 | None = None) -> Frame:
+    f = unseal(wire, session_key)
     peer_id, seq, ref, opt = struct.unpack_from("<QIII", f, 4)
     if not opt & OPT_RESP and ref != _checksum(f):
         raise ValueError("IoTVideo frame checksum mismatch")

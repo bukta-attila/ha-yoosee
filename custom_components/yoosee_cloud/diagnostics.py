@@ -79,6 +79,8 @@ def _secrets(hass: HomeAssistant) -> dict[str, str]:
 def _mask(text: str, secrets: dict[str, str]) -> str:
     for value in sorted(secrets, key=len, reverse=True):
         text = re.sub(rf"(?<![^\W_]){re.escape(value)}(?![^\W_])", secrets[value], text)
+        if re.fullmatch(r"-?\d+", value):
+            text = text.replace((int(value) & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little").hex(), secrets[value])
     return ADDRESS.sub("<ip>", TOKEN_PARAM.sub(r"\1=<hidden>", RTSP_URL.sub("rtsp://<hidden>", text)))
 
 

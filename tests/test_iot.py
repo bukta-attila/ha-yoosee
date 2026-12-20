@@ -1,9 +1,10 @@
 import asyncio
+import re
 import struct
 import unittest
 import unittest.mock
 
-from fake_iot import IOT_DEVICE, MATERIAL, SESSION_ID, TERM_ID, TOKEN, FakeCamera, FakeServer, stream_message
+from fake_iot import IOT_DEVICE, MATERIAL, SESSION_ID, TERM_ID, TOKEN, FakeCamera, FakeServer, record_list, stream_message
 from gwell import iot, iot_call, iot_media, iot_playback
 from gwell.av import AudioUnit, VideoUnit
 from gwell.cloud import P2PAccount
@@ -136,6 +137,32 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         await self.sign_in(session)
         with self.assertRaisesRegex(IotError, "another sign-in"):
             await asyncio.wait_for(asyncio.shield(session.closed), 2)
+
+
+class DroppedPacketTest(unittest.IsolatedAsyncioTestCase):
+    async def test_first_drops_show_the_bytes_then_only_a_count(self):
+        session = IotSession(P2PAccount(1, 2, 3, 4, 5, access_id="1", access_token=TOKEN.hex()))
+        session._key = RC5(MATERIAL)
+
+        def damaged(ftype, opt, body):
+            f = iot._plain(iot.MAGIC_SESSION, ftype, SESSION_ID, 7, opt, body)
+            f[0x10] ^= 1
+            return iot._seal(f, session._key)
+        body = bytes(range(40))
+        with self.assertLogs("gwell.iot_session", "DEBUG") as logs:
+            for _ in range(20):
+                session.datagram_received(damaged(iot.FT_INNER, iot.OPT_SESSION, body), ("127.0.0.1", 1))
+            session.datagram_received(damaged(iot.FT_CERTIFY + 1, iot.OPT_STATIC, body), ("127.0.0.1", 1))
+            session.datagram_received(b"\x70\x01" + bytes(6), ("127.0.0.1", 1))
+        lines = [x.split(":", 2)[2] for x in logs.output]
+        what = "dropped packet: IoTVideo frame checksum mismatch (7eb9, 64 bytes)"
+        self.assertEqual(lines[0], lines[2])
+        self.assertRegex(lines[0], rf"^{re.escape(what)}, type 0xb9, seq 7, flags 0x00020000, ref 0x[0-9a-f]{{8}}, "
+                                   rf"checksum 0x[0-9a-f]{{8}}, body {body.hex()}$")
+        self.assertEqual(lines[3:6], [f"{what}, {n} times so far" for n in (4, 8, 16)])
+        self.assertEqual(lines[6], "dropped packet: IoTVideo frame checksum mismatch (7e0d, 64 bytes), sign-in frame, bytes not logged")
+        self.assertEqual(lines[7], "dropped packet: not an IoTVideo frame (7001, 8 bytes), raw 7001000000000000")
+        self.assertEqual(len(lines), 8)
 
 
 KEY_PICTURE = b"\0\0\0\1\x67abc\0\0\0\1\x68de\0\0\0\1\x65" + bytes(range(256)) * 60
@@ -278,6 +305,16 @@ class CallTest(SessionTest):
             await self.watch(noise)
         self.assertIn("call ended while waiting for the picture", logs.output[-1])
 
+    async def test_dropped_audio_is_logged_once(self):
+        stream = bytearray(v1_stream())
+        stream[8] = 4
+        with self.assertLogs("gwell.iot_call", "DEBUG") as logs:
+            items = await self.watch(FakeCamera(bytes(stream)), count=2)
+        self.assertEqual([x.data for x in items], [KEY_PICTURE, PICTURE])
+        dropped = [x for x in logs.output if "dropped aac audio" in x]
+        self.assertEqual(dropped, [f"DEBUG:gwell.iot_call:dropped aac audio: pts 1000, frames of [32, 32] bytes, {SOUND[0].hex()}"])
+        self.assertRegex(logs.output[-1], r"records by type \{.*\}, 1 audio units dropped$")
+
     async def test_refusal_is_reported(self):
         with self.assertRaisesRegex(IotError, "reason 7"):
             await self.watch(FakeCamera(b"", reject=True))
@@ -298,7 +335,11 @@ class CallTest(SessionTest):
     async def test_recording_list_in_packages_and_pages(self):
         records = [(1000 + i * 60_000, 59_000) for i in range(200)]
         camera = FakeCamera(b"", records=records)
-        server, found = await self.query(camera)
+        with self.assertLogs("gwell.iot_session", "DEBUG") as logs:
+            server, found = await self.query(camera)
+        first = iot_playback.LIST_ITEMS[3].pack(0, 59_000, 0).hex()
+        self.assertTrue(any(re.search(rf"recording list: page 0 of 3, package 0, 30 entries, start \w+{first}$", x)
+                            for x in logs.output))
         self.assertEqual(found, [iot_playback.Record(*r, "alarm") for r in records])
         self.assertEqual([r[3] for r in camera.requests], [0, 1, 2])
         self.assertEqual(server.receipts, [500, 501, 500, 501, 500, 501])
@@ -311,6 +352,16 @@ class CallTest(SessionTest):
 
     async def test_empty_recording_list(self):
         self.assertEqual((await self.query(FakeCamera(b"")))[1], [])
+
+    async def test_unreadable_list_is_logged_whole(self):
+        camera = FakeCamera(b"", records=[(1000, 59_000)])
+        answer = camera.answer
+        camera.answer = lambda message: [x[:-3] for x in answer(message)]
+        with (self.assertLogs("gwell.iot_session", "DEBUG") as logs,
+              self.assertRaisesRegex(IotError, "unreadable recording list")):
+            await self.query(camera)
+        payload = record_list(3, 0, 1, iot_playback.LAST_PACKAGE, [(1000, 59_000)])[:-3].hex()
+        self.assertIn(f"DEBUG:gwell.iot_session:recording list: unreadable (truncated record list), {payload}", logs.output)
 
     async def test_list_error_is_reported(self):
         with self.assertRaisesRegex(IotError, "day list \\(code 20142\\)"):

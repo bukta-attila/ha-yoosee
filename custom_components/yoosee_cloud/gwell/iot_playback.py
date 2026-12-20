@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 CMD_STREAM_BEGIN = 4
 CMD_LIST = 16
@@ -47,6 +47,7 @@ class RecordPage:
     total_pages: int
     pkg_index: int
     records: list[Record]
+    head: bytes = field(default=b"", compare=False)
 
 
 @dataclass(frozen=True)
@@ -92,7 +93,7 @@ def parse_list(payload: bytes) -> RecordPage:
              for i in range(LIST_HEAD.size, o, TYPE_LEN)]
     records = [Record(base + offset, duration, types[t] if t < ntypes else "")
                for offset, duration, t in item.iter_unpack(payload[o:o + count * item.size])]
-    return RecordPage(page, total, pkg, records)
+    return RecordPage(page, total, pkg, records, bytes(payload[:o + (item.size if count else 0)]))
 
 
 def build_passthrough_body(device_id: int, tid: int, msg_id: int, message: bytes) -> bytes:

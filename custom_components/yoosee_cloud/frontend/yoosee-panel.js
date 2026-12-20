@@ -356,7 +356,7 @@ class YooseePanel extends HTMLElement {
         if (m.type === 'session') { sid = m.session_id; q.splice(0).forEach(send); }
         else if (m.type === 'answer') pc.setRemoteDescription({ type: 'answer', sdp: m.answer }).then(() => { if (this.pc === pc && pc.getTransceivers()[0].currentDirection === 'inactive') this.hlsLive(ent, st); }).catch(e => this.liveFail(e));
         else if (m.type === 'candidate') pc.addIceCandidate(m.candidate).catch(() => { });
-        else if (m.type === 'error') this.liveFail(m);
+        else if (m.type === 'error') this.rtcErr(pc, m, ent, st);
       }, { type: 'camera/webrtc/offer', entity_id: ent, offer: off.sdp });
       if (this.pc === pc) this.unsub = un; else un();
     } catch (e) { if (this.pc === pc) this.liveFail(e); }
@@ -373,6 +373,14 @@ class YooseePanel extends HTMLElement {
     this.note(`webrtc ${st}, ice ${ice},`, p ? `local ${cand(by(p.localCandidateId))}, remote ${cand(by(p.remoteCandidateId))}`
       : `remote: ${list('remote-candidate', x => `${cand(x)} ${tried(x)}`)}, local: ${list('local-candidate', cand)}`);
     if (why) this.liveFail(why);
+  }
+
+  async rtcErr(pc, e, ent, st) {
+    const c = this.c, r = await this._hass.callWS({ type: 'yoosee_cloud/cameras' }).catch(() => ({ cameras: [] }));
+    if (this.pc !== pc) return;
+    if (r.cameras.find(x => x.entry_id === c.entry_id && x.device_id === c.device_id)?.codec !== 'hevc') return this.liveFail(e);
+    this.note('webrtc failed:', e);
+    this.hlsLive(ent, st);
   }
 
   hlsLive(ent, st) {

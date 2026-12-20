@@ -71,7 +71,8 @@ def ws_cameras(hass, connection, msg):
     for eid, account in hass.data.get(DOMAIN, {}).items():
         for dev, c in account.cameras.items():
             live = c.live_camera or reg.async_get_entity_id("camera", DOMAIN, f"{eid}_{dev}")
-            cams.append({"entry_id": eid, "device_id": dev, "name": c.name, "live_camera": live})
+            cams.append({"entry_id": eid, "device_id": dev, "name": c.name, "live_camera": live,
+                         "codec": c.keyframe_codec})
     connection.send_result(msg["id"], {"cameras": cams})
 
 

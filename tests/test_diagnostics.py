@@ -31,6 +31,8 @@ class DiagnosticsTest(unittest.IsolatedAsyncioTestCase):
                     break
         except ctl.GwellError:
             pass
+        logging.getLogger("yoosee_cloud.gwell.iot_session").debug(
+            "ignored frame 0xb9, 40 bytes, body 02000000%s", IOT_DEVICE.to_bytes(8, "little").hex())
         logging.getLogger("yoosee_cloud.api").debug(f"browser: {IOT_DEVICE} Nappali rtsp://admin:pw@203.0.113.9:554/onvif1")
         entries = types.SimpleNamespace(async_entries=lambda domain: [self.account.entry])
         hass = types.SimpleNamespace(data={"yoosee_cloud": {"e1": self.account}}, config_entries=entries)
@@ -39,8 +41,10 @@ class DiagnosticsTest(unittest.IsolatedAsyncioTestCase):
             report = await diagnostics.async_get_config_entry_diagnostics(hass, self.account.entry)
         text = json.dumps(report)
         self.assertIn("browser: <camera 1> <camera 1> rtsp://<hidden>", text)
+        self.assertIn("body 02000000<camera 1>", text)
         for secret in (str(IOT_DEVICE), "Nappali", "203.0.113.9", "127.0.0.1", "very-secret", "someone@example.com",
-                       "hunter2-pw", str(self.account.entry.data["p2p_session"]["access_token"])):
+                       "hunter2-pw", str(self.account.entry.data["p2p_session"]["access_token"]),
+                       IOT_DEVICE.to_bytes(8, "little").hex()):
             self.assertNotIn(secret, text)
         return report, text
 
@@ -57,6 +61,12 @@ class DiagnosticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["cameras"][0]["last_live_error"], "camera is offline (code 8000)")
         self.assertIn("live view failed", report["problems"][-1])
         self.assertIn("camera is offline (code 8000)", text)
+
+    def test_ids_inside_logged_bytes_are_masked(self):
+        secrets = {str(IOT_DEVICE): "<camera 1>", "-42": "<hidden>"}
+        body = (IOT_DEVICE.to_bytes(8, "little") + (-42 & (1 << 64) - 1).to_bytes(8, "little")).hex()
+        self.assertEqual(diagnostics._mask(f"camera {IOT_DEVICE}, body ff{body}ff", secrets),
+                         "camera <camera 1>, body ff<camera 1><hidden>ff")
 
     def test_details_stay_out_of_the_home_assistant_log(self):
         diagnostics.start_recording()

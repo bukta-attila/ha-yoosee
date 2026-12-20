@@ -30,7 +30,7 @@ IDLE_TIMEOUT_S = 15.0
 QUEUE_RECORDS = 512
 STATS_TICKS = 100
 STREAMING_STATS_TICKS = 6000
-LOGGED_RECORDS = 20
+LOGGED_RECORDS = 5
 PENDING_CODES = (0, 8050)
 CALL_ERRORS = {
     8000: "camera is offline",
@@ -67,7 +67,9 @@ class IotCall:
         self._round = 0
         self._step = "calling"
         self._seen: set[tuple] = set()
-        self._packets = self._records = 0
+        self._packets = 0
+        self._records: dict[int, int] = {}
+        self._dropped_audio = 0
         self._camera_started = False
         self._received = 0
         self._parser = iot_media.MediaParser()
@@ -151,7 +153,12 @@ class IotCall:
                         if code:
                             raise IotError(f"camera could not play the recording (code {code})")
                         return
-                elif not isinstance(item, AudioUnit) or audio == "amr":
+                elif isinstance(item, AudioUnit) and audio != "amr":
+                    self._dropped_audio += 1
+                    if self._dropped_audio == 1:
+                        _LOGGER.debug("dropped %s audio: pts %d, frames of %s bytes, %s", audio, item.pts,
+                                      [len(f) for f in item.frames], item.frames[0][:64].hex())
+                else:
                     if isinstance(item, VideoUnit):
                         last = time.monotonic()
                         self._step = "streaming"
@@ -160,9 +167,10 @@ class IotCall:
                     last += time.monotonic() - paused
 
     async def close(self) -> None:
-        _LOGGER.debug("call ended while %s: %d packets, control acked %d, camera start %s, %d bytes, stream v%d, %d skipped",
-                      self._step, self._packets, self._control.snd_una, self._camera_started, self._received,
-                      self._parser.version, self._parser.skipped)
+        _LOGGER.debug("call ended while %s: %d packets, control acked %d, camera start %s, %d bytes, stream v%d, %d skipped, "
+                      "records by type %s, %d audio units dropped", self._step, self._packets, self._control.snd_una,
+                      self._camera_started, self._received, self._parser.version, self._parser.skipped, self._records,
+                      self._dropped_audio)
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -270,8 +278,8 @@ class IotCall:
 
     def _on_records(self, records: list[tuple[int, bytes]]) -> None:
         for kind, body in records:
-            self._records += 1
-            if self._records <= LOGGED_RECORDS or kind != iot_media.TLV_AV:
+            n = self._records[kind] = self._records.get(kind, 0) + 1
+            if n <= LOGGED_RECORDS or kind != iot_media.TLV_AV:
                 _LOGGER.debug("record type %d, %d bytes, %s", kind, len(body), (body[:32] if kind == iot_media.TLV_AV else body).hex())
             if kind == iot_media.TLV_AV:
                 self._av.put_nowait(body)

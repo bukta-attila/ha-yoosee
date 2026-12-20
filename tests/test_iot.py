@@ -83,6 +83,17 @@ class FrameTest(unittest.TestCase):
         frame = iot.decode(bytes.fromhex("7f0d2800568fd6c0074a497e0116810a0511cce500002100f29f3773cebfd2f47c9633bb233e1d18"))
         self.assertEqual((frame.type, frame.peer_id, frame.body), (0x0D, TERM_ID, bytes(range(16))))
 
+    def test_compressed_frame(self):
+        packed = (bytes.fromhex("491c1b") + struct.pack("<I", 0x80000100) + b"abcdefgh"
+                  + struct.pack("<H", 0xCB << 5 | 6 << 2) + b"tail-bytes!")
+        key = RC5(MATERIAL)
+        wires = [iot._seal(iot._plain(iot.MAGIC_SESSION, iot.FT_INNER, SESSION_ID, 5,
+                                      iot.OPT_SESSION | iot.OPT_COMPRESSED | size << 1, packed), key) for size in (27, 26)]
+        frame = iot.decode(wires[0], key)
+        self.assertEqual((frame.body, frame.opt), (b"abcdefghabcdefghtail-bytes!", iot.OPT_SESSION))
+        with self.assertRaises(ValueError):
+            iot.decode(wires[1], key)
+
     def test_damaged_frames_are_rejected(self):
         for wire in (LIST[:-1], b"", LIST[:-1] + b"\0", INIT):
             with self.assertRaises(ValueError):
@@ -291,6 +302,12 @@ class CallTest(SessionTest):
         self.assertEqual(found, [iot_playback.Record(*r, "alarm") for r in records])
         self.assertEqual([r[3] for r in camera.requests], [0, 1, 2])
         self.assertEqual(server.receipts, [500, 501, 500, 501, 500, 501])
+
+    async def test_recording_list_too_big_for_one_frame(self):
+        records = [(1000 + i * 60_000, 59_000) for i in range(80)]
+        server, found = await self.query(FakeCamera(b"", records=records, package=80))
+        self.assertEqual(found, [iot_playback.Record(*r, "alarm") for r in records])
+        self.assertEqual(server.receipts, [500])
 
     async def test_empty_recording_list(self):
         self.assertEqual((await self.query(FakeCamera(b"")))[1], [])

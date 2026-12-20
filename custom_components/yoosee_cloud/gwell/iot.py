@@ -38,6 +38,8 @@ OPT_AUTH = 1 << 22
 OPT_TIME = 1 << 24
 AUTH_LEN = 0x50
 TIME_LEN = 0x10
+QLZ_HASHES = 0x800
+QLZ_LITERALS = (4, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0)
 
 LIST_HOST = "list.iotvideo.cloudlinks.cn"
 LIST_PORT = 51701
@@ -168,9 +170,65 @@ def decode(wire: bytes, session_key: RC5 | None = None) -> Frame:
     peer_id, seq, ref, opt = struct.unpack_from("<QIII", f, 4)
     if not opt & OPT_RESP and ref != _checksum(f):
         raise ValueError("IoTVideo frame checksum mismatch")
+    body = bytes(f[HEADER_LEN:])
     if opt & OPT_COMPRESSED:
-        raise ValueError("compressed IoTVideo frame")
-    return Frame(f[0], f[1], peer_id, seq, ref, opt, bytes(f[HEADER_LEN:]))
+        size, opt, body = opt >> 1 & 0x7FFF, opt & 0xFFFF0000, _unzip(body)
+        if len(body) != size:
+            raise ValueError("compressed IoTVideo frame has the wrong length")
+    return Frame(f[0], f[1], peer_id, seq, ref, opt, body)
+
+
+def _unzip(src: bytes) -> bytes:
+    head = 9 if src[:1] and src[0] & 2 else 3
+    width = head // 2
+    if len(src) < head or int.from_bytes(src[1:1 + width], "little") != len(src):
+        raise ValueError("damaged compressed IoTVideo frame")
+    size = int.from_bytes(src[1 + width:head], "little")
+    if not src[0] & 1:
+        return src[head:head + size]
+    out = bytearray()
+    table, counts = [[-1] * 4 for _ in range(QLZ_HASHES)], bytearray(QLZ_HASHES)
+    hashed, i, cword = -1, head, 1
+
+    def hash_upto(end: int) -> None:
+        nonlocal hashed
+        while hashed < end:
+            hashed += 1
+            v = int.from_bytes(out[hashed:hashed + 3], "little")
+            h = (v >> 13 ^ v >> 9 ^ v) & QLZ_HASHES - 1
+            table[h][counts[h] & 3] = hashed
+            counts[h] = counts[h] + 1 & 0xFF
+
+    while len(out) < size:
+        if cword == 1:
+            cword, i = int.from_bytes(src[i:i + 4], "little"), i + 4
+        if i + 4 > len(src):
+            raise ValueError("damaged compressed IoTVideo frame")
+        fetch = int.from_bytes(src[i:i + 4], "little")
+        if cword & 1:
+            cword >>= 1
+            ref = table[fetch >> 5 & QLZ_HASHES - 1][fetch & 3]
+            n, i = ((fetch >> 2 & 7) + 2, i + 2) if fetch & 0x1C else (src[i + 2], i + 3)
+            if not 0 <= ref <= len(out) - 3 or n > size - len(out) - 4:
+                raise ValueError("damaged compressed IoTVideo frame")
+            for k in range(n):
+                out.append(out[ref + k])
+            hash_upto(len(out) - n)
+            hashed = len(out) - 1
+        elif len(out) < size - 11:
+            n = QLZ_LITERALS[cword & 0xF]
+            out += src[i:i + n]
+            cword, i = cword >> n, i + n
+            hash_upto(len(out) - 3)
+        else:
+            while len(out) < size:
+                if cword == 1:
+                    cword, i = 1 << 31, i + 4
+                if i >= len(src):
+                    raise ValueError("damaged compressed IoTVideo frame")
+                out.append(src[i])
+                cword, i = cword >> 1, i + 1
+    return bytes(out)
 
 
 def _salt(rand) -> int:

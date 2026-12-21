@@ -358,7 +358,7 @@ class YooseePanel extends HTMLElement {
       const un = await h.connection.subscribeMessage(m => {
         if (this.pc !== pc) return;
         if (m.type === 'session') { sid = m.session_id; q.splice(0).forEach(send); }
-        else if (m.type === 'answer') pc.setRemoteDescription({ type: 'answer', sdp: m.answer }).then(() => { if (this.pc === pc && pc.getTransceivers()[0].currentDirection === 'inactive') this.hlsLive(ent, st); }).catch(e => this.liveFail(e));
+        else if (m.type === 'answer') pc.setRemoteDescription({ type: 'answer', sdp: m.answer }).then(() => { if (this.pc === pc && pc.getTransceivers()[0].currentDirection === 'inactive') this.rtcErr(pc, 'no video in the answer', ent, st); }).catch(e => this.liveFail(e));
         else if (m.type === 'candidate') pc.addIceCandidate(m.candidate).catch(() => { });
         else if (m.type === 'error') this.rtcErr(pc, m, ent, st);
       }, { type: 'camera/webrtc/offer', entity_id: ent, offer: off.sdp });

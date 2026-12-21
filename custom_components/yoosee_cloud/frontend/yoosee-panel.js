@@ -388,7 +388,7 @@ class YooseePanel extends HTMLElement {
   }
 
   hlsLive(ent, st) {
-    if (!hevc()) return this.liveFail('no common video format', 'no_codec');
+    if (!hevc()) return this.mseLive();
     this.note('no common video format, using the stream player');
     this.stopLive();
     this.c.hls = true;
@@ -411,6 +411,24 @@ class YooseePanel extends HTMLElement {
     this.liveOk = !hls;
     if (hls) this.hlsWait(el, ent);
     this.render();
+  }
+
+  async mseLive() {
+    this.note('no common video format, converting to h264');
+    this.stopLive();
+    const el = this.alt = document.createElement('video'), ac = this.lab = new AbortController();
+    Object.assign(el, { muted: !this.un, playsInline: true });
+    this.lv.classList.add('hide');
+    this.box.append(el);
+    this.lto = setTimeout(() => { if (this.alt === el && !this.liveOk) this.liveFail('no converted picture in 20 s'); }, 20000);
+    this.render();
+    try {
+      const { url } = await this.ws({ type: 'yoosee_cloud/clip', name: 'live' });
+      const res = await fetch(url, { signal: ac.signal });
+      if (!res.ok) throw new Error(`converted live view: http ${res.status}`);
+      await this.mse(res, el, ac, 0, () => { this.note('converted live view playing'); this.liveOk = true; this.tries = 0; this.render(); });
+      if (this.alt === el) this.liveFail('converted live view ended');
+    } catch (e) { if (this.alt === el) this.liveFail(e); }
   }
 
   hlsWait(el, ent) {
@@ -441,6 +459,7 @@ class YooseePanel extends HTMLElement {
     this.liveOk = false;
     clearTimeout(this.lto);
     if (this.unsub) { try { this.unsub(); } catch (e) { } this.unsub = null; }
+    if (this.lab) { this.lab.abort(); this.lab = null; }
     if (pc) pc.close();
     if (this.lv) this.lv.srcObject = null;
     if (this.alt) { this.alt.remove(); this.alt = null; this.lv.classList.remove('hide'); }
@@ -460,7 +479,6 @@ class YooseePanel extends HTMLElement {
     this.rv.pause();
     this.rv.removeAttribute('src');
     this.rv.load();
-    if (this.rurl) { URL.revokeObjectURL(this.rurl); this.rurl = null; }
   }
 
   toLive(quiet) {
@@ -490,63 +508,66 @@ class YooseePanel extends HTMLElement {
     const ac = this.ab = new AbortController();
     const ready = () => { if (this.rec !== rec || !rec.load) return; rec.load = false; this.render(); };
     try {
-      const { url } = await this.ws({ type: 'yoosee_cloud/clip', name: seg[2], offset: Math.floor(off) });
+      const { url } = await this.ws({ type: 'yoosee_cloud/clip', name: seg[2], offset: Math.floor(off), h264: !hevc() });
       const res = await fetch(url, { signal: ac.signal });
       if (!res.ok) throw new Error();
-      const mime = `video/mp4; codecs="${res.headers.get('X-Codecs') || 'avc1.42E01E'}"`;
-      const MS = window.ManagedMediaSource || window.MediaSource;
-      if (!MS || !MS.isTypeSupported(mime)) {
-        if (!rv.canPlayType(mime)) throw { code: 'no_codec', message: 'unsupported ' + mime };
-        const b = await res.blob();
-        if (ac.signal.aborted) return;
-        this.rurl = URL.createObjectURL(b);
-        rv.src = this.rurl;
-        rv.addEventListener('loadedmetadata', () => { rv.currentTime = off; rv.play().catch(() => { }); ready(); }, { once: true });
-        return;
-      }
-      const ms = new MS();
-      rv.disableRemotePlayback = true;
-      this.rurl = URL.createObjectURL(ms);
-      rv.src = this.rurl;
-      await new Promise(y => ms.addEventListener('sourceopen', y, { once: true }));
-      const sb = ms.addSourceBuffer(mime), rd = res.body.getReader();
-      let pend = [], len = 0, go = false;
-      const flush = async () => {
-        if (!len) return;
-        const buf = new Uint8Array(len);
-        let o = 0;
-        for (const p of pend) { buf.set(p, o); o += p.length; }
-        pend = []; len = 0;
-        await put(sb, () => sb.appendBuffer(buf));
-        const st = sb.buffered.length ? sb.buffered.start(0) : 0, end = sb.buffered.length ? sb.buffered.end(sb.buffered.length - 1) : 0;
-        if (!go && end > Math.max(off, st) + 1.5) { go = true; rv.currentTime = Math.max(off, st); rv.play().catch(() => { }); ready(); }
-      };
-      for (;;) {
-        const { done, value } = await rd.read();
-        if (ac.signal.aborted) return;
-        if (done) break;
-        pend.push(value); len += value.length;
-        if (len >= 262144 || !go) await flush();
-        if (go && sb.buffered.length) {
-          const ct = rv.currentTime;
-          if (ct - sb.buffered.start(0) > BEHIND_S + 10) await put(sb, () => sb.remove(0, ct - BEHIND_S));
-          while (sb.buffered.length && sb.buffered.end(sb.buffered.length - 1) - rv.currentTime > AHEAD_S) {
-            await new Promise(y => setTimeout(y, 500));
-            if (ac.signal.aborted || this.rec !== rec) return;
-          }
-        }
-      }
-      await flush();
-      rec.done = true;
-      if (ms.readyState === 'open') ms.endOfStream();
-      if (!go && !sb.buffered.length) throw new Error();
-      if (!go) { rv.currentTime = sb.buffered.start(0); rv.play().catch(() => { }); ready(); }
+      if (await this.mse(res, rv, ac, off, ready)) rec.done = true;
     } catch (e) {
       if (ac.signal.aborted || this.rec !== rec) return;
       this.note('playback failed:', e);
       this.toast(this.t(e?.code === 'no_codec' ? 'no_codec' : 'play_err'), 4000);
       this.toLive();
     }
+  }
+
+  async mse(res, v, ac, off, ready) {
+    const mime = `video/mp4; codecs="${res.headers.get('X-Codecs') || 'avc1.42E01E'}"`;
+    const MS = window.ManagedMediaSource || window.MediaSource;
+    const src = x => { const u = URL.createObjectURL(x); ac.signal.addEventListener('abort', () => URL.revokeObjectURL(u)); v.src = u; };
+    if (!MS || !MS.isTypeSupported(mime)) {
+      if (!v.canPlayType(mime)) throw { code: 'no_codec', message: 'unsupported ' + mime };
+      const b = await res.blob();
+      if (ac.signal.aborted) return;
+      src(b);
+      v.addEventListener('loadedmetadata', () => { v.currentTime = off; v.play().catch(() => { }); ready(); }, { once: true });
+      return;
+    }
+    const ms = new MS();
+    v.disableRemotePlayback = true;
+    src(ms);
+    await new Promise(y => ms.addEventListener('sourceopen', y, { once: true }));
+    const sb = ms.addSourceBuffer(mime), rd = res.body.getReader();
+    let pend = [], len = 0, go = false;
+    const flush = async () => {
+      if (!len) return;
+      const buf = new Uint8Array(len);
+      let o = 0;
+      for (const p of pend) { buf.set(p, o); o += p.length; }
+      pend = []; len = 0;
+      await put(sb, () => sb.appendBuffer(buf));
+      const st = sb.buffered.length ? sb.buffered.start(0) : 0, end = sb.buffered.length ? sb.buffered.end(sb.buffered.length - 1) : 0;
+      if (!go && end > Math.max(off, st) + 1.5) { go = true; v.currentTime = Math.max(off, st); v.play().catch(() => { }); ready(); }
+    };
+    for (;;) {
+      const { done, value } = await rd.read();
+      if (ac.signal.aborted) return;
+      if (done) break;
+      pend.push(value); len += value.length;
+      if (len >= 262144 || !go) await flush();
+      if (go && sb.buffered.length) {
+        const ct = v.currentTime;
+        if (ct - sb.buffered.start(0) > BEHIND_S + 10) await put(sb, () => sb.remove(0, ct - BEHIND_S));
+        while (sb.buffered.length && sb.buffered.end(sb.buffered.length - 1) - v.currentTime > AHEAD_S) {
+          await new Promise(y => setTimeout(y, 500));
+          if (ac.signal.aborted) return;
+        }
+      }
+    }
+    await flush();
+    if (ms.readyState === 'open') ms.endOfStream();
+    if (!go && !sb.buffered.length) throw new Error();
+    if (!go) { v.currentTime = sb.buffered.start(0); v.play().catch(() => { }); ready(); }
+    return true;
   }
 
   dayLb(day) {

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hmac
 import logging
 import secrets
+from collections.abc import AsyncIterator
 from datetime import date, datetime, time, timedelta
 from time import monotonic
 from urllib.parse import quote
@@ -20,6 +21,7 @@ from .const import DOMAIN, EXPORT_MAX_S, EXPORT_URL, LIVE_URL, STREAM_URL, STREA
 from .controller import Controller
 from .gwell import fmp4, gute
 from .gwell.client import GwellError
+from .local import to_h264
 from .login import LoginUnavailable
 
 _LOGGER = logging.getLogger(__name__)
@@ -116,7 +118,7 @@ async def ws_recordings(hass, connection, msg):
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/clip", vol.Required("name"): str,
                                   vol.Optional("offset", default=0): vol.All(int, vol.Range(min=0, max=86400)),
-                                  **_TARGET})
+                                  vol.Optional("h264", default=False): bool, **_TARGET})
 @callback
 def ws_clip(hass, connection, msg):
     c = _ctrl(hass, msg.get("entry_id"), msg.get("device_id"))
@@ -124,11 +126,12 @@ def ws_clip(hass, connection, msg):
         connection.send_error(msg["id"], "not_found", "no such camera")
         return
     try:
-        _descriptor(c, msg["name"])
+        if msg["name"] != "live":
+            _descriptor(c, msg["name"])
     except ValueError:
         connection.send_error(msg["id"], "invalid_format", "bad recording name")
         return
-    path = f"{STREAM_URL}/{c.entry.entry_id}/{c.dev_id}/{msg['name']}?offset={msg['offset']}"
+    path = f"{STREAM_URL}/{c.entry.entry_id}/{c.dev_id}/{msg['name']}?offset={msg['offset']}" + ("&h264=1" if msg["h264"] else "")
     url = async_sign_path(hass, path, timedelta(seconds=STREAM_URL_TTL_S),
                           refresh_token_id=connection.refresh_token_id)
     connection.send_result(msg["id"], {"url": url})
@@ -224,7 +227,7 @@ async def _serve(request: web.Request, gen, label: str, live: bool = False) -> w
             return web.Response(status=502, text=str(e))
         _LOGGER.debug("%s: first data after %.1f s", label, monotonic() - started)
         headers = {"Content-Type": "video/x-flv", "Cache-Control": "no-store"}
-        if not live:
+        if first[4:8] == b"ftyp":
             headers = {"Content-Type": "video/mp4", "Cache-Control": "no-store",
                        "X-Codecs": fmp4.codec_from_init(first) or "avc1.42E01E"}
         resp = web.StreamResponse(headers=headers)
@@ -244,6 +247,11 @@ async def _serve(request: web.Request, gen, label: str, live: bool = False) -> w
         await gen.aclose()
 
 
+async def _live(c: Controller) -> tuple[AsyncIterator[bytes], str, str]:
+    url = await c.rtsp_url()
+    return (c.rtsp_stream(url), "mpegts", "local RTSP") if url else (c.live_stream(), "flv", "cloud")
+
+
 class StreamView(HomeAssistantView):
     url = STREAM_URL + "/{entry_id}/{device_id}/{name}"
     name = f"api:{DOMAIN}:stream"
@@ -253,15 +261,21 @@ class StreamView(HomeAssistantView):
         hass = request.app["hass"]
         try:
             c = _ctrl(hass, entry_id, int(device_id))
-            desc = c and _descriptor(c, name)
+            desc = c and name != "live" and _descriptor(c, name)
             offset = max(0, min(86400, int(request.query.get("offset", "0"))))
         except ValueError:
             return web.Response(status=400)
         if c is None:
             return web.Response(status=404)
+        if name == "live":
+            gen, fmt, source = await _live(c)
+            return await _serve(request, to_h264(c.ffmpeg, gen, fmt, c.name), "h264 live view (%s)" % source, live=True)
         if c.exporting:
             return web.Response(status=409, text="export in progress")
-        return await _serve(request, c.stream(desc, offset), "playback %s offset %d" % (name, offset))
+        gen = c.stream(desc, offset)
+        if request.query.get("h264"):
+            gen = to_h264(c.ffmpeg, gen, "mp4", c.name)
+        return await _serve(request, gen, "playback %s offset %d" % (name, offset))
 
 
 class ExportView(HomeAssistantView):
@@ -292,6 +306,5 @@ class LiveView(HomeAssistantView):
         c = _ctrl(request.app["hass"], entry_id, int(device_id))
         if c is None:
             return web.Response(status=404)
-        url = await c.rtsp_url()
-        gen = c.rtsp_stream(url) if url else c.live_stream()
-        return await _serve(request, gen, "live view (%s)" % ("local RTSP" if url else "cloud"), live=True)
+        gen, _, source = await _live(c)
+        return await _serve(request, gen, "live view (%s)" % source, live=True)

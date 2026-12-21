@@ -4,9 +4,11 @@ import asyncio
 import logging
 import re
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from urllib.parse import quote
 
 from .const import DISCOVERY_PORT, DISCOVERY_TIMEOUT_S, RTSP_PORT
+from .gwell.fmp4 import codec_from_init
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -78,6 +80,53 @@ async def rtsp_ts(ffmpeg: str, url: str) -> AsyncIterator[bytes]:
             proc.kill()
         await errors
         _LOGGER.debug("local RTSP ended with code %s after %d bytes", await proc.wait(), size)
+
+
+async def to_h264(ffmpeg: str, chunks: AsyncIterator[bytes], fmt: str, name: str) -> AsyncIterator[bytes]:
+    proc = feed = None
+    try:
+        async for first in chunks:
+            break
+        else:
+            return
+        codec = codec_from_init(first) or ("hevc" if b"hvc1" in first else fmt)
+        if codec.startswith("avc1"):
+            yield first
+            async for chunk in chunks:
+                yield chunk
+            return
+        _LOGGER.debug("camera %s: converting %s video to h264", name, codec)
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0", "-copyts",
+            "-f", fmt, "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "ultrafast",
+            "-tune", "zerolatency", "-c:a", "copy", "-f", "mp4", "-avoid_negative_ts", "disabled", "-frag_duration", "500000",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof+frag_discont", "pipe:1",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+
+        async def pump() -> None:
+            try:
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    proc.stdin.write(first)
+                    async for chunk in chunks:
+                        await proc.stdin.drain()
+                        proc.stdin.write(chunk)
+            finally:
+                proc.stdin.close()
+
+        feed = asyncio.ensure_future(pump())
+        while chunk := await proc.stdout.read(65536):
+            yield chunk
+        if feed.done():
+            feed.result()
+    finally:
+        if proc and proc.returncode is None:
+            proc.kill()
+        if feed:
+            feed.cancel()
+            await asyncio.wait([feed])
+        if proc:
+            await proc.wait()
+        await chunks.aclose()
 
 
 async def jpeg(ffmpeg: str, source: list[str], data: bytes | None = None) -> bytes | None:

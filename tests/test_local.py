@@ -6,7 +6,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import _support
+from gwell.audio import AAC_CONFIG
+from gwell.av import VideoUnit
+from gwell.flv import FlvMuxer
+from gwell.fmp4 import Fmp4Muxer, codec_from_init
+from synth_av import FRAME_US, HAVE_FFMPEG, h264_units, hevc_units
 from test_controller import _Entry, _Hass, ctl
+from test_fmp4 import aac_frames
 from yoosee_cloud import local
 from yoosee_cloud.const import CONF_RTSP_PASSWORD, CONF_SOURCE
 from yoosee_cloud.login import LoginUnavailable
@@ -86,6 +93,83 @@ class LiveTest(unittest.TestCase):
                                  input=asyncio.run(run()), capture_output=True, check=True).stdout.decode()
         self.assertIn("h264,640", out)
         self.assertIn("aac", out)
+
+
+async def _source(mux, codec, units, closed=None, aac=()):
+    aac = list(aac)
+    try:
+        for i, u in enumerate(units):
+            for out in mux.feed(VideoUnit(i * FRAME_US, u, i == 0, codec)):
+                yield out[0] if isinstance(out, tuple) else out
+            while aac and aac[0][0] <= i * FRAME_US:
+                out = mux.feed_audio(*aac.pop(0))
+                for x in [out] if isinstance(out, bytes) else out or ():
+                    yield x
+        if isinstance(mux, Fmp4Muxer):
+            for out in mux.flush():
+                yield out
+    finally:
+        if closed is not None:
+            closed.append(True)
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg not installed")
+class H264Test(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        asyncio.get_running_loop().set_debug(False)
+
+    async def convert(self, chunks, fmt):
+        out = [c async for c in local.to_h264("ffmpeg", chunks, fmt, "Cam")]
+        probe = await asyncio.to_thread(
+            subprocess.run, ["ffprobe", "-v", "error", "-count_frames", "-show_entries",
+                             "stream=codec_name,width,height,start_time,nb_read_frames", "-of", "csv=p=0", "-"],
+            input=b"".join(out), capture_output=True, check=True)
+        return codec_from_init(out[0]), probe.stdout.decode().strip()
+
+    async def test_converts_hevc_playback_and_live(self):
+        units = hevc_units(2, "640x360")
+        codec, probe = await self.convert(_source(Fmp4Muxer(start_s=30), "hevc", units), "mp4")
+        self.assertTrue(codec.startswith("avc1"))
+        self.assertEqual(probe, "h264,640,360,30.000000,30")
+        codec, probe = await self.convert(_source(FlvMuxer(), "hevc", units), "flv")
+        self.assertTrue(codec.startswith("avc1"))
+        self.assertRegex(probe, r"^h264,640,360,[\d.]+,30$")
+
+    async def test_keeps_the_sound(self):
+        aac = await aac_frames()
+        for mux, fmt in ((Fmp4Muxer(), "mp4"), (FlvMuxer(), "flv")):
+            mux.audio = AAC_CONFIG
+            out = [c async for c in local.to_h264("ffmpeg", _source(mux, "hevc", hevc_units(2, "640x360"), aac=aac), fmt, "Cam")]
+            self.assertRegex(codec_from_init(out[0]), r"^avc1\.\w+,mp4a\.40\.2$")
+            probe = await asyncio.to_thread(
+                subprocess.run, ["ffprobe", "-v", "error", "-count_frames", "-select_streams", "a", "-show_entries",
+                                 "stream=codec_name,sample_rate,channels,nb_read_frames", "-of", "csv=p=0", "-"],
+                input=b"".join(out), capture_output=True, check=True)
+            codec, rate, channels, frames = probe.stdout.decode().strip().split(",")
+            self.assertEqual((codec, rate, channels), ("aac", "16000", "1"))
+            self.assertGreater(int(frames), 25)
+
+    async def test_keeps_h264(self):
+        units = h264_units(2, "640x360")
+        want = b"".join([c async for c in _source(Fmp4Muxer(), "h264", units)])
+        with mock.patch("asyncio.create_subprocess_exec") as spawn:
+            got = b"".join([c async for c in local.to_h264("ffmpeg", _source(Fmp4Muxer(), "h264", units), "mp4", "Cam")])
+        self.assertEqual(got, want)
+        spawn.assert_not_called()
+
+    async def test_stops_ffmpeg_and_source_on_close(self):
+        procs, closed, spawn = [], [], asyncio.create_subprocess_exec
+
+        async def record(*args, **kwargs):
+            procs.append(await spawn(*args, **kwargs))
+            return procs[-1]
+
+        gen = local.to_h264("ffmpeg", _source(FlvMuxer(), "hevc", hevc_units(6, "640x360") * 100, closed), "flv", "Cam")
+        with mock.patch("asyncio.create_subprocess_exec", record):
+            await anext(gen)
+            await gen.aclose()
+        self.assertEqual(procs[0].returncode, -9)
+        self.assertEqual(closed, [True])
 
 
 class SourceTest(unittest.TestCase):

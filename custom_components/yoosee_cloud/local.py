@@ -16,6 +16,7 @@ LOGGED_ERRORS = 20
 ERROR = re.compile(r"error|fail|could not|invalid|missing|timed out|refused|unauthorized|denied|not found|consider", re.I)
 PROBE = b"\x01\x00\x00\x00"
 REPLY = b"\x02\x00\x00\x00"
+RTSP_AUTH = re.compile(r'(Authorization: Basic |response=)("[^"]*"|\S+)')
 
 
 class _Listener(asyncio.DatagramProtocol):
@@ -144,9 +145,23 @@ async def to_h264(ffmpeg: str, chunks: AsyncIterator[bytes], fmt: str, name: str
         await chunks.aclose()
 
 
-async def jpeg(ffmpeg: str, source: list[str], data: bytes | None = None) -> bytes | None:
+def _rtsp_exchange(lines: list[str]) -> list[str]:
+    out, sending = [], False
+    for line in lines:
+        if line.endswith("] Sending:"):
+            sending = True
+        elif sending and line == "--":
+            sending = False
+        elif sending and line:
+            out.append("> " + RTSP_AUTH.sub(r"\1<hidden>", line))
+        elif "] line='" in line and line.endswith("'") and not line.endswith("line=''"):
+            out.append("< " + line.split("] line='", 1)[1][:-1])
+    return out
+
+
+async def jpeg(ffmpeg: str, source: list[str], data: bytes | None = None, loglevel: str = "error") -> bytes | None:
     proc = await asyncio.create_subprocess_exec(
-        ffmpeg, "-hide_banner", "-loglevel", "error", *source, "-frames:v", "1", "-f", "image2", "-c:v", "mjpeg",
+        ffmpeg, "-hide_banner", "-loglevel", loglevel, *source, "-frames:v", "1", "-f", "image2", "-c:v", "mjpeg",
         "pipe:1", stdin=asyncio.subprocess.PIPE if data else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
@@ -157,10 +172,13 @@ async def jpeg(ffmpeg: str, source: list[str], data: bytes | None = None) -> byt
         _LOGGER.debug("snapshot timed out")
         return None
     if not out:
-        _LOGGER.debug("snapshot failed: %s", errors.decode(errors="replace").replace(source[-1], "<source>").strip()[-500:])
+        lines = errors.decode(errors="replace").replace(source[-1], "<source>").replace("\r", "").splitlines()
+        if exchange := _rtsp_exchange(lines):
+            _LOGGER.debug("rtsp exchange: %s", " | ".join(exchange))
+        _LOGGER.debug("snapshot failed: %s", "\n".join(line for line in lines if loglevel == "error" or ERROR.search(line) and "] line='" not in line)[-500:])
     return out or None
 
 
 async def rtsp_jpeg(ffmpeg: str, url: str) -> bytes | None:
     return await jpeg(ffmpeg, ["-rtsp_transport", "udp", "-timeout", "3000000", "-analyzeduration", "500000", "-probesize", "32768",
-                                "-allowed_media_types", "video", "-i", url])
+                                "-allowed_media_types", "video", "-i", url], loglevel="trace")

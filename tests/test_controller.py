@@ -188,5 +188,36 @@ class ControllerTest(unittest.TestCase):
         self.assertIsNone(c.client)
 
 
+class ClientRaceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_cameras_never_share_the_account_at_once(self):
+        running, peak = set(), []
+
+        class Client:
+            def __init__(self, acc, dev_id, password):
+                self.alive = False
+                self.media = None
+
+            async def start(self):
+                running.add(self)
+                peak.append(len(running))
+                await asyncio.sleep(0.05)
+                self.alive = True
+
+            async def stop(self):
+                running.discard(self)
+                self.alive = False
+
+        async def ready(*args, **kwargs):
+            return "pw"
+
+        account = ctl.Account(_Hass(), _Entry({}, {DEV_ID: {}, DEV_ID + 1: {}}))
+        account.account = account.password = ready
+        real, ctl.GwellClient = ctl.GwellClient, Client
+        self.addCleanup(setattr, ctl, "GwellClient", real)
+        await asyncio.gather(*(c._client() for c in account.cameras.values()))
+        self.assertEqual(max(peak), 1)
+        self.assertEqual(len(running), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

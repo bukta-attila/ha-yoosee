@@ -30,6 +30,7 @@ PHONE_PING_TAIL = 2
 DIRECT_PING_FLAG = 3
 RECORD_PAGE = 64
 RECORD_MAX_PAGES = 30
+LOGGED_DROPS = 3
 
 
 class GwellError(Exception):
@@ -92,6 +93,7 @@ class GwellClient:
         self._tasks: set[asyncio.Task] = set()
         self.media: MediaSession | None = None
         self.registered = False
+        self._drops: dict[str, int] = {}
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -122,6 +124,7 @@ class GwellClient:
                     f.cancel()
             d.clear()
         if self._transport:
+            _LOGGER.debug("camera %s: p2p client stopped", self.dev_id)
             self._transport.close()
             self._transport = None
         self.registered = False
@@ -135,6 +138,13 @@ class GwellClient:
         self._tasks.add(t)
         t.add_done_callback(self._tasks.discard)
         return t
+
+    def _drop(self, what: str, detail: str) -> None:
+        n = self._drops[what] = self._drops.get(what, 0) + 1
+        if n <= LOGGED_DROPS:
+            _LOGGER.debug("%s, %s", what, detail)
+        elif n & n - 1 == 0:
+            _LOGGER.debug("%s, %d times so far", what, n)
 
     def sendto(self, data: bytes, addr: tuple[str, int]) -> None:
         if self._transport:
@@ -185,7 +195,8 @@ class GwellClient:
                 continue
         else:
             raise GwellError("no p2p server answered")
-        _LOGGER.debug("p2p server selected")
+        _LOGGER.debug("p2p server selected, camera %s, local port %d", self.dev_id,
+                      self._transport.get_extra_info("sockname")[1])
         certify = self._spawn(self._certify())
         await self._send_reliable(*cloud.build_init_info(self.codec))
         self._spawn(self._send_reliable(*cloud.build_heartbeat(self.codec, self.server_tag), need_resp=cloud.ST_HEARTBEAT_RESP))
@@ -227,7 +238,8 @@ class GwellClient:
                 self.sendto(frame, self.server)
                 return None
             for attempt in range(tries):
-                _LOGGER.debug("send 0x%02x %s, try %d, %d bytes", sub, _NAMES.get(sub, ""), attempt + 1, len(frame))
+                _LOGGER.debug("send 0x%02x %s, try %d, %d bytes, frame %d, camera %s", sub, _NAMES.get(sub, ""), attempt + 1,
+                              len(frame), fid, self.dev_id)
                 self.sendto(frame, self.server)
                 waits = [f for f in (ack_f, resp_f) if f and not f.done()]
                 if not waits:
@@ -289,19 +301,26 @@ class GwellClient:
         except ValueError:
             _LOGGER.debug("undecodable gute frame 0x%02x", data[1])
             return
-        _LOGGER.debug("got 0x%02x %s%s, %d bytes, flags 0x%08x", f.subtype, _NAMES.get(f.subtype, ""),
-                      " ack" if f.is_ack else "", len(f.body), f.flags)
+        _LOGGER.debug("got 0x%02x %s%s, %d bytes, flags 0x%08x, frame %d, camera %s", f.subtype, _NAMES.get(f.subtype, ""),
+                      " ack" if f.is_ack else "", len(f.body), f.flags, f.frame_id, self.dev_id)
         if self.codec.needs_ack(f):
             self.sendto(self.codec.ack(f), addr)
         if f.is_ack:
             fut = self._acks.get((f.subtype, f.frame_id))
-            if fut and not fut.done():
+            matched = bool(fut and not fut.done())
+            if matched:
                 fut.set_result(f)
+            if not matched or f.flags or f.body:
+                self._drop(f"camera {self.dev_id}: {'' if matched else 'un'}matched ack 0x{f.subtype:02x}, result {f.flags}",
+                           f"frame {f.frame_id}, waiting for {sorted(self._acks)}, body {f.body.hex()}")
             return
         if f.is_resp:
             fut = self._resps.get((f.subtype, f.word10))
             if fut and not fut.done():
                 fut.set_result(f)
+            else:
+                self._drop(f"camera {self.dev_id}: unmatched response 0x{f.subtype:02x}",
+                           f"to frame {f.word10}, waiting for {sorted(self._resps)}")
             return
         if f.subtype == cloud.ST_LISTSRV_RESP:
             if self._listsrv and not self._listsrv.done():
@@ -316,6 +335,9 @@ class GwellClient:
             fut = self._call_waiters.get(cp.link_id)
             if fut and not fut.done():
                 fut.set_result(cp)
+            else:
+                self._drop(f"camera {self.dev_id}: call answer for another call",
+                           f"link {cp.link_id:08x}, waiting for {[f'{k:08x}' for k in self._call_waiters]}")
 
     def _on_mesg(self, f: cloud.Frame, addr) -> None:
         try:
@@ -326,10 +348,14 @@ class GwellClient:
             _, ack = cloud.build_mesg_ack(self.codec, m)
             self.sendto(ack, addr)
         if m.src_id != self.dev_id or not m.payload:
+            self._drop(f"camera {self.dev_id}: message from {m.src_id}", f"{len(m.payload)} bytes, command {m.payload[:1].hex()}")
             return
         fut = self._mesg_waiters.get(m.payload[0])
         if fut and not fut.done():
             fut.set_result(m.payload)
+        else:
+            self._drop(f"camera {self.dev_id}: unexpected message 0x{m.payload[0]:02x}",
+                       f"waiting for {sorted(self._mesg_waiters)}, {len(m.payload)} bytes, {m.payload[:16].hex()}")
 
     async def _query(self, payload: bytes, reply_cmd: int) -> bytes:
         async with self._mesg_lock:
@@ -538,6 +564,10 @@ class MediaSession:
             rec = mtp.parse_record(data)
         except ValueError:
             return
+        if rec.type == mtp.TYPE_STREAM_CONTROL:
+            sid = int.from_bytes(rec.body[:4], "little")
+            self.c._drop(f"camera {self.c.dev_id}: stream control {rec.body[4:8].hex()} for {'this' if sid == self.stream_id else 'another'} stream",
+                         f"{len(rec.body)} bytes, {rec.body[:28].hex()}<hidden>{rec.body[32:].hex()}")
         if rec.type == mtp.TYPE_STREAM_CONTROL and len(rec.body) == mtp.STREAM_CONTROL_LEN:
             sc = mtp.parse_stream_control(rec.body)
             if sc.session_id != self.stream_id:
@@ -569,10 +599,16 @@ class MediaSession:
                                  mtp.build_stream_control(sid, mtp.SC_START, call_type, param, self.c.password_enc))
         self._accept = asyncio.get_running_loop().create_future()
         deadline = time.monotonic() + START_TIMEOUT_S
+        tries = 0
         while not self._accept.done():
             if time.monotonic() > deadline:
+                _LOGGER.debug("camera %s: no accept after %d start requests, type %d, param %s, %s, control sent %d acked %d, "
+                              "last data %.1f s ago", self.c.dev_id, tries, call_type, param.hex(),
+                              "direct" if self.direct_ok else "relay", self.kcp_ctrl.snd_nxt, self.kcp_ctrl.snd_una,
+                              time.monotonic() - self.last_rx)
                 self.stream_id = None
                 raise GwellError("camera did not accept the stream")
+            tries += 1
             self._send_ctrl(start)
             try:
                 await asyncio.wait_for(asyncio.shield(self._accept), START_RETRY_S * 2)

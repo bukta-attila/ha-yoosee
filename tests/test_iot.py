@@ -315,6 +315,12 @@ class CallTest(SessionTest):
         self.assertEqual(dropped, [f"DEBUG:gwell.iot_call:dropped alaw audio: pts 1000, frames of [32, 32] bytes, {SOUND[0].hex()}"])
         self.assertRegex(logs.output[-1], r"records by type \{.*\}, 1 audio units dropped$")
 
+    async def test_routes_tried_are_logged(self):
+        with self.assertLogs("gwell.iot_call", "DEBUG") as logs:
+            self.check_items(await self.watch(FakeCamera(v1_stream())))
+        self.assertTrue(any(re.search(r"trying (lan|relay) \d+ private port \d+", x) for x in logs.output))
+        self.assertRegex(logs.output[-1], r"call ended while streaming in round \d+:")
+
     async def test_refusal_is_reported(self):
         with self.assertRaisesRegex(IotError, "reason 7"):
             await self.watch(FakeCamera(b"", reject=True))

@@ -53,6 +53,7 @@ class Account:
         self._iot: IotSession | None = None
         self._iot_lock = asyncio.Lock()
         self._iot_users = 0
+        self.connecting = asyncio.Lock()
         self.options = dict(entry.options)
         subentries = camera_subentries(entry)
         self.subentry_state = {sid: dict(s.data) for sid, s in subentries.items()}
@@ -248,29 +249,30 @@ class Controller:
             if self.client:
                 await self.client.stop()
                 self.client = None
-            await self.hub.release(self)
-            self.state = "connecting"
-            acc = await self.hub.account()
-            if self._device_password is None:
-                self._device_password = await self.hub.password(self.dev_id)
-            for force in (False, True):
-                if force:
-                    acc = await self.hub.account(force=True)
-                c = GwellClient(acc, self.dev_id, self._device_password)
-                try:
-                    await c.start()
-                except SessionExpired:
+            async with self.hub.connecting:
+                await self.hub.release(self)
+                self.state = "connecting"
+                acc = await self.hub.account()
+                if self._device_password is None:
+                    self._device_password = await self.hub.password(self.dev_id)
+                for force in (False, True):
                     if force:
+                        acc = await self.hub.account(force=True)
+                    c = GwellClient(acc, self.dev_id, self._device_password)
+                    try:
+                        await c.start()
+                    except SessionExpired:
+                        if force:
+                            self.state = "error"
+                            raise
+                        continue
+                    except Exception:
                         self.state = "error"
                         raise
-                    continue
-                except Exception:
-                    self.state = "error"
-                    raise
-                self.client = c
-                self.state = "ready"
-                self._ensure_idle_watch()
-                return c
+                    self.client = c
+                    self.state = "ready"
+                    self._ensure_idle_watch()
+                    return c
         raise GwellError("unreachable")
 
     def _ensure_idle_watch(self) -> None:

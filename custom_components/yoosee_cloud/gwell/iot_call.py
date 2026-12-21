@@ -153,7 +153,7 @@ class IotCall:
                         if code:
                             raise IotError(f"camera could not play the recording (code {code})")
                         return
-                elif isinstance(item, AudioUnit) and audio != "amr":
+                elif isinstance(item, AudioUnit) and item.codec not in ("amr", "aac"):
                     self._dropped_audio += 1
                     if self._dropped_audio == 1:
                         _LOGGER.debug("dropped %s audio: pts %d, frames of %s bytes, %s", audio, item.pts,

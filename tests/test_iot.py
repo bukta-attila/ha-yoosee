@@ -307,12 +307,12 @@ class CallTest(SessionTest):
 
     async def test_dropped_audio_is_logged_once(self):
         stream = bytearray(v1_stream())
-        stream[8] = 4
+        stream[8] = 1
         with self.assertLogs("gwell.iot_call", "DEBUG") as logs:
             items = await self.watch(FakeCamera(bytes(stream)), count=2)
         self.assertEqual([x.data for x in items], [KEY_PICTURE, PICTURE])
-        dropped = [x for x in logs.output if "dropped aac audio" in x]
-        self.assertEqual(dropped, [f"DEBUG:gwell.iot_call:dropped aac audio: pts 1000, frames of [32, 32] bytes, {SOUND[0].hex()}"])
+        dropped = [x for x in logs.output if "dropped alaw audio" in x]
+        self.assertEqual(dropped, [f"DEBUG:gwell.iot_call:dropped alaw audio: pts 1000, frames of [32, 32] bytes, {SOUND[0].hex()}"])
         self.assertRegex(logs.output[-1], r"records by type \{.*\}, 1 audio units dropped$")
 
     async def test_refusal_is_reported(self):

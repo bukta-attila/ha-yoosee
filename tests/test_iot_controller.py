@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fake_iot import IOT_DEVICE, MATERIAL, TERM_ID, TOKEN, FakeCamera, FakeServer
 from gwell import cloud, iot_media
-from synth_av import FRAME_US, HAVE_FFMPEG, av_blob, frame, hevc_units, trafs
+from synth_av import FRAME_US, HAVE_FFMPEG, adts_frames, av_blob, frame, h264_units, hevc_units, trafs
 from test_controller import _Entry, _Hass, ctl
 from yoosee_cloud.const import CONF_ACCOUNT, CONF_ACCOUNT_PASSWORD, CONF_LOGIN_REGION, CONF_P2P
 from yoosee_cloud.login import account_to_dict
@@ -17,6 +17,8 @@ from yoosee_cloud.login import account_to_dict
 STREAM_HEAD = iot_media.V1_MAGIC + struct.pack("<BBHBBBBIHBBHHI", 0, 1, 0, 5, 0, 0, 1, 8000, 160, 1, 15, 1280, 0, 720)
 
 HEVC_HEAD = STREAM_HEAD[:18] + b"\5" + STREAM_HEAD[19:]
+AAC_HEAD = STREAM_HEAD[:8] + b"\4" + STREAM_HEAD[9:12] + struct.pack("<IH", 16000, 1024) + STREAM_HEAD[18:]
+AAC_US = 64000
 
 
 def _ms(t):
@@ -75,6 +77,38 @@ class IotControllerTest(unittest.IsolatedAsyncioTestCase):
         codec, width, height, frames = probe.stdout.decode().strip().split(",")
         self.assertEqual((codec, width, height), ("h264", "1280", "720"))
         self.assertGreater(int(frames), 15)
+
+    @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg not installed")
+    async def test_aac_sound_in_live_and_playback(self):
+        sound = adts_frames(6)
+        stream = AAC_HEAD + b"".join(frame(u, i * FRAME_US, sound[i * FRAME_US // AAC_US:(i + 1) * FRAME_US // AAC_US],
+                                           i * FRAME_US // AAC_US * AAC_US) for i, u in enumerate(h264_units(6)))
+        start = datetime(2026, 11, 17, 10, 0, tzinfo=UTC)
+        c = await self.open(stream, {"records": [(_ms(start), 6000)]})
+        chunks = []
+        gen = c.live_stream()
+        async with asyncio.timeout(30):
+            async for chunk in gen:
+                chunks.append(chunk)
+                if len(chunks) > 60:
+                    break
+        await gen.aclose()
+        await asyncio.wait([c._live])
+        live = b"".join(chunks)
+        rec, = await c.recordings(date(2026, 11, 17))
+        async with asyncio.timeout(30):
+            play = b"".join([chunk async for chunk in c.stream(rec.descriptor)])
+        self.assertIn(bytes((0xAF, 0, 0x14, 0x08)), live)
+        self.assertIn(b"mp4a", play)
+        for data in (live, play):
+            self.assertIn(sound[10][7:], data)
+            probe = await asyncio.to_thread(
+                subprocess.run, ["ffprobe", "-v", "error", "-count_frames", "-select_streams", "a", "-show_entries",
+                                 "stream=codec_name,sample_rate,channels,nb_read_frames", "-of", "csv=p=0", "-"],
+                input=data, capture_output=True)
+            codec, rate, channels, frames = probe.stdout.decode().strip().split(",")
+            self.assertEqual((codec, rate, channels), ("aac", "16000", "1"))
+            self.assertGreater(int(frames), 25)
 
     async def test_days_and_recordings(self):
         c = await self.open(b"", {"days": [_ms(datetime(2026, 11, d, tzinfo=UTC)) for d in (15, 17)], "records": [

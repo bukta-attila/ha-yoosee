@@ -113,7 +113,7 @@ class AudioMuxTest(unittest.TestCase):
     def test_two_tracks(self):
         aac = asyncio.run(aac_frames())
         m = fmp4.Fmp4Muxer(start_s=7.0)
-        m.audio = True
+        m.audio = audio.AAC_CONFIG
         chunks = []
         for u in units(120):
             chunks += m.feed(u)

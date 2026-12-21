@@ -50,6 +50,10 @@ class ExportTest(unittest.TestCase):
             with self.assertRaisesRegex(export.ExportError, "with code \\d+: .*Invalid data"):
                 asyncio.run(export.write_part("ffmpeg", chunks(), Path(td) / "a.mp4", 5, lambda s: None))
 
+    def test_join_error_is_reported(self):
+        with tempfile.TemporaryDirectory() as td, self.assertRaisesRegex(export.ExportError, r"join the parts, code [1-9]\d*: .*a\.mp4"):
+            asyncio.run(export.join("ffmpeg", [Path(td, "a.mp4")], Path(td, "out.mp4")))
+
     def test_export_two_recordings(self):
         asyncio.run(asyncio.wait_for(self._run(), 120))
 

@@ -135,6 +135,26 @@ class H264Test(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(codec.startswith("avc1"))
         self.assertRegex(probe, r"^h264,640,360,[\d.]+,30$")
 
+    async def test_logs_the_conversion(self):
+        with self.assertLogs("yoosee_cloud.local", "DEBUG") as logs:
+            await self.convert(_source(Fmp4Muxer(), "hevc", hevc_units(4, "640x360")), "mp4")
+        self.assertRegex(logs.output[-1], r"Cam: h264 conversion of hvc1\S* ended with code 0 after [\d.]+ s, [1-9]\d+ bytes in, "
+                                          r"[1-9]\d+ bytes out, 3\.\d s of video, [\d.]+x real time, ffmpeg: no errors")
+
+    async def test_logs_ffmpeg_errors(self):
+        async def broken():
+            try:
+                yield b"hvc1" + bytes(5000)
+            finally:
+                closed.append(True)
+
+        closed = []
+        with self.assertLogs("yoosee_cloud.local", "DEBUG") as logs:
+            out = [c async for c in local.to_h264("ffmpeg", broken(), "mp4", "Cam")]
+        self.assertEqual((out, closed), ([], [True]))
+        self.assertRegex(logs.output[-1], r"Cam: h264 conversion of hevc ended with code [1-9]\d* after [\d.]+ s, 5004 bytes in, "
+                                          r"0 bytes out, 0\.0 s of video, 0\.00x real time, ffmpeg: .*Invalid data")
+
     async def test_keeps_the_sound(self):
         aac = await aac_frames()
         for mux, fmt in ((Fmp4Muxer(), "mp4"), (FlvMuxer(), "flv")):

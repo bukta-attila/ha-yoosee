@@ -17,6 +17,14 @@ AAC_FRAME_US = 1024 * 1_000_000 // SAMPLE_RATE
 AAC_CONFIG = bytes((0x14, 0x08))
 AAC_RATES = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
 MAX_FILL = 750
+STDERR_TAIL = 2000
+
+
+async def stderr_tail(stream: asyncio.StreamReader) -> str:
+    data = b""
+    while chunk := await stream.read(4096):
+        data = (data + chunk)[-STDERR_TAIL:]
+    return " | ".join(line.strip() for line in data.decode(errors="replace").splitlines() if line.strip())
 
 
 def aac_rate(config: bytes) -> int:
@@ -41,10 +49,11 @@ class AacEncoder:
                 self.ffmpeg, "-hide_banner", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0",
                 "-f", "amr", "-i", "pipe:0", "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "aac",
                 "-flush_packets", "1", "-f", "adts", "pipe:1",
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         except OSError as e:
             _LOGGER.debug("audio encoder unavailable: %s", e)
             return b""
+        self._errors = asyncio.ensure_future(stderr_tail(self.proc.stderr))
         self.proc.stdin.write(AMR_HEADER)
         self._reader = asyncio.ensure_future(self._read())
         return AAC_CONFIG
@@ -89,7 +98,8 @@ class AacEncoder:
                     self.on_frame(self._pts(n - 1), body[skip:])
                 n += 1
         except (asyncio.IncompleteReadError, ConnectionError):
-            _LOGGER.debug("audio encoder ended after %d frames", n)
+            _LOGGER.debug("audio encoder ended after %d frames with code %s, ffmpeg: %s", n, await self.proc.wait(),
+                          await self._errors or "no errors")
 
     async def close(self) -> None:
         if self._reader:

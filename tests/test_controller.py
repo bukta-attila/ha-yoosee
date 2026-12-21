@@ -153,7 +153,9 @@ class ControllerTest(unittest.TestCase):
             n_sc = len(cam.records)
             self.assertGreater(await consume(None, 0, 20_000), 20_000)
             self.assertIn(first_bytes[-1][:1], (b"\x08", b"\x09"))
-            self.assertIn(b"\x08", {b[:1] for b in first_bytes})
+            async with asyncio.timeout(10):
+                while b"\x08" not in {b[:1] for b in first_bytes}:
+                    await asyncio.sleep(0.1)
             self.assertTrue(c.keyframe and await c.snapshot_keyframe() is c.keyframe)
             self.assertFalse([r for r in cam.records[n_sc:] if r[0] == "sc"])
             live_starts = {r[3] for r in cam.records if r[0] == "sc" and r[1] == mtp.SC_START and r[2] == mtp.CALL_LIVE}

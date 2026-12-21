@@ -296,5 +296,31 @@ class SourceTest(unittest.TestCase):
         self.assertEqual(asyncio.run(run()), (False, True, False))
 
 
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg not installed")
+class RtspSnapshotTest(unittest.IsolatedAsyncioTestCase):
+    async def test_logs_the_rtsp_exchange_without_the_password(self):
+        async def answer(reader, writer):
+            while request := (await reader.readuntil(b"\r\n\r\n")).decode():
+                cseq = request.split("CSeq: ")[1].split("\r\n")[0]
+                status = ("200 OK" if request.startswith("OPTIONS") else "400 Bad Request" if "Authorization" in request
+                          else '401 Unauthorized\r\nWWW-Authenticate: Digest realm="cam", nonce="n1"')
+                writer.write(f"RTSP/1.0 {status}\r\nCSeq: {cseq}\r\n\r\n".encode())
+
+        server = await asyncio.start_server(answer, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            with self.assertLogs("yoosee_cloud.local", "DEBUG") as logs:
+                self.assertIsNone(await local.rtsp_jpeg("ffmpeg", local.rtsp_url("127.0.0.1", "s3cret").replace(":554", f":{port}")))
+        finally:
+            server.close()
+        text = "\n".join(logs.output)
+        self.assertIn("< RTSP/1.0 401 Unauthorized", text)
+        self.assertIn('> Authorization: Digest username="admin", realm="cam"', text)
+        self.assertIn("response=<hidden>", text)
+        self.assertIn("< RTSP/1.0 400 Bad Request", text)
+        self.assertIn("snapshot failed: [in#0", text)
+        self.assertNotIn("s3cret", text)
+
+
 if __name__ == "__main__":
     unittest.main()

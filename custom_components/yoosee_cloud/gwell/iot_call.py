@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
 import struct
@@ -99,6 +100,9 @@ class IotCall:
             self._candidates.insert(0, (routes.lan, False))
         if not self._candidates:
             raise IotError("server offered no route to the camera")
+        _LOGGER.debug("trying %s", ", ".join(
+            f"{self._label(addr, relayed)} {'private' if ipaddress.ip_address(addr[0]).is_private else 'public'} port {addr[1]}"
+            for addr, relayed in self._candidates))
         self._step = "looking for a path"
         self._tasks = [asyncio.create_task(self._meter_loop()), asyncio.create_task(self._kcp_loop())]
         path = await self._wait(self._path, PATH_TIMEOUT_S, "no route to the camera answered")
@@ -167,8 +171,8 @@ class IotCall:
                     last += time.monotonic() - paused
 
     async def close(self) -> None:
-        _LOGGER.debug("call ended while %s: %d packets, control acked %d, camera start %s, %d bytes, stream v%d, %d skipped, "
-                      "records by type %s, %d audio units dropped", self._step, self._packets, self._control.snd_una,
+        _LOGGER.debug("call ended while %s in round %d: %d packets, control acked %d, camera start %s, %d bytes, stream v%d, %d skipped, "
+                      "records by type %s, %d audio units dropped", self._step, self._round, self._packets, self._control.snd_una,
                       self._camera_started, self._received, self._parser.version, self._parser.skipped, self._records,
                       self._dropped_audio)
         for task in self._tasks:

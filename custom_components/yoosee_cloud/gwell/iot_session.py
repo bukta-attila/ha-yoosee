@@ -240,10 +240,15 @@ class IotSession(asyncio.DatagramProtocol):
             self.closed.exception()
         self.close()
 
+    def error_received(self, exc: Exception) -> None:
+        _LOGGER.debug("udp error: %s", exc)
+
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         if data[:1] == MTP_MAGIC:
             if call := self.calls.get(mtp_link(data)):
                 call.on_mtp(data, addr)
+            else:
+                self._drop(f"media packet for no call ({data[1:2].hex()}, link {mtp_link(data)})", data)
             return
         try:
             frame = iot.decode(data, self._key)

@@ -21,7 +21,7 @@ MAX_LINES = 10_000
 MAX_PROBLEMS = 50
 PROBLEM = re.compile(r"WARNING|ERROR|fail|no answer|refused|timed out", re.I)
 NOISE = re.compile(r"marker |got .* ack, \d+ bytes, flags|got \S+ (heartbeat|mesg)|send \S+ (heartbeat|mesg), try 1,")
-SHOWN_FIELD = re.compile(r"model|version|type|category|online|status|product|ability|support|p2p", re.I)
+SHOWN_FIELD = re.compile(r"model|version|type|category|online|status|product|ability|support|p2p|devicecate|devfuncode|^properties$|devconfig", re.I)
 SECRET_FIELD = re.compile(r"key|token|secret|pass|pwd|user|name|sn$|mac|ip$|url", re.I)
 RTSP_URL = re.compile(r"rtsp://\S+")
 TOKEN_PARAM = re.compile(r"\b(auth|authSig|token)=[^&\s\"']+")

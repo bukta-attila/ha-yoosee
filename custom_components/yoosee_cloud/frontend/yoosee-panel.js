@@ -1,5 +1,6 @@
 const AHEAD_S = 60;
 const BEHIND_S = 30;
+const STALL_S = 5;
 const ZV = [86400, 3600, 600, 60];
 const ZK = [10, 30, 60, 300, 600, 1800, 3600, 10800];
 
@@ -522,7 +523,13 @@ class YooseePanel extends HTMLElement {
 
   async mse(res, v, ac, off, ready) {
     const mime = `video/mp4; codecs="${res.headers.get('X-Codecs') || 'avc1.42E01E'}"`;
-    const MS = window.ManagedMediaSource || window.MediaSource;
+    const MS = window.ManagedMediaSource || window.MediaSource, on = { signal: ac.signal }, tag = `${mime}, h264 ${/\/live\?|[?&]h264=/.test(res.url)}`;
+    const bad = (...a) => { const t = Date.now(); this.bads = (this.bads || []).filter(x => t - x < 60000); if (ac.signal.aborted || this.bads.length >= 5) return; this.bads.push(t); this.note('player', ...a, tag); };
+    const ranges = () => [...Array(v.buffered.length).keys()].map(i => `${v.buffered.start(i).toFixed(1)}-${v.buffered.end(i).toFixed(1)}`).join(' ') || 'none';
+    let last = -1, still = 0;
+    const tick = setInterval(() => { if (v.paused || v.ended || v.currentTime !== last) { last = v.currentTime; still = 0; } else if (++still === STALL_S) bad(`stalled ${STALL_S} s at`, last.toFixed(1), 'buffered', ranges(), 'ready', v.readyState); }, 1000);
+    ac.signal.addEventListener('abort', () => clearInterval(tick));
+    v.addEventListener('error', () => bad('video error', v.error?.code, v.error?.message), on);
     const src = x => { const u = URL.createObjectURL(x); ac.signal.addEventListener('abort', () => URL.revokeObjectURL(u)); v.src = u; };
     if (!MS || !MS.isTypeSupported(mime)) {
       if (!v.canPlayType(mime)) throw { code: 'no_codec', message: 'unsupported ' + mime };
@@ -537,6 +544,7 @@ class YooseePanel extends HTMLElement {
     src(ms);
     await new Promise(y => ms.addEventListener('sourceopen', y, { once: true }));
     const sb = ms.addSourceBuffer(mime), rd = res.body.getReader();
+    sb.addEventListener('error', () => bad('source buffer error, media source', ms.readyState), on);
     let pend = [], len = 0, go = false;
     const flush = async () => {
       if (!len) return;

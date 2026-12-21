@@ -9,8 +9,8 @@ from test_iot_controller import STREAM_HEAD, IotControllerTest as Base
 from yoosee_cloud import controller as ctl
 from yoosee_cloud import diagnostics
 
-DEVICE = {"devId": str(IOT_DEVICE), "devName": "Nappali", "model": "GW_X1", "devIp": "203.0.113.9",
-          "gwell": {"secretKey": "very-secret", "version": "13.1"}}
+DEVICE = {"devId": str(IOT_DEVICE), "devName": "Nappali", "model": "GW_X1", "devIp": "203.0.113.9", "deviceCate": "7", "linkType": 2,
+          "devFunCode": 3, "properties": 1025, "gwell": {"secretKey": "very-secret", "version": "13.1", "devConfig": 9}}
 
 
 class DiagnosticsTest(unittest.IsolatedAsyncioTestCase):
@@ -51,7 +51,8 @@ class DiagnosticsTest(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg not installed")
     async def test_working_camera(self):
         report, text = await self.report(STREAM_HEAD + av_blob(6))
-        for part in ('"type": "IoTVideo", "id_digits": 10', '"model": "GW_X1"', '"version": "13.1"', "signed in, 1 cameras", "relays 1 udp",
+        for part in ('"type": "IoTVideo", "id_digits": 10', '"model": "GW_X1"', '"version": "13.1", "devConfig": 9',
+                     '"deviceCate": "7", "linkType": 2, "devFunCode": 3, "properties": 1025', "signed in, 1 cameras", "relays 1 udp",
                      "connected over relay 0", "stream v1: video h264", "VideoUnit"):
             self.assertIn(part, text)
 

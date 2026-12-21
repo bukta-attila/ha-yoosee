@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from urllib.parse import quote
 
 from .const import DISCOVERY_PORT, DISCOVERY_TIMEOUT_S, RTSP_PORT
+from .gwell.audio import stderr_tail
 from .gwell.fmp4 import codec_from_init
 
 _LOGGER = logging.getLogger(__name__)
@@ -92,8 +94,52 @@ def _has_moov(data: bytes) -> bool:
     return False
 
 
+class _Output:
+    def __init__(self) -> None:
+        self.size = 0
+        self.start: float | None = None
+        self.end = 0.0
+        self._scale = 0
+        self._buf = b""
+        self._skip = 0
+
+    def feed(self, data: bytes) -> bytes:
+        self.size += len(data)
+        cut = min(self._skip, len(data))
+        self._skip -= cut
+        self._buf += data[cut:]
+        while len(self._buf) >= 8:
+            size, kind = int.from_bytes(self._buf[:4], "big"), self._buf[4:8]
+            if size < 8:
+                self._buf, self._skip = b"", 1 << 62
+            elif kind in (b"moov", b"moof") and len(self._buf) < size:
+                break
+            else:
+                if kind in (b"moov", b"moof"):
+                    self._read(self._buf[:size])
+                self._skip = max(0, size - len(self._buf))
+                self._buf = self._buf[size:]
+        return data
+
+    def _read(self, box: bytes) -> None:
+        if (i := box.find(b"mdhd")) > 0:
+            self._scale = int.from_bytes(box[i + (24 if box[i + 4] else 16):][:4], "big")
+        i = box.find(b"tfhd")
+        while i > 0:
+            if box[i + 8:i + 12] == b"\0\0\0\1" and self._scale and (j := box.find(b"tfdt", i)) > 0:
+                self.end = int.from_bytes(box[j + 8:j + (16 if box[j + 4] else 12)], "big") / self._scale
+                self.start = self.end if self.start is None else self.start
+            i = box.find(b"tfhd", i + 4)
+
+    @property
+    def seconds(self) -> float:
+        return self.end - self.start if self.start is not None else 0.0
+
+
 async def to_h264(ffmpeg: str, chunks: AsyncIterator[bytes], fmt: str, name: str) -> AsyncIterator[bytes]:
     proc = feed = None
+    sent = 0
+    out = _Output()
     try:
         async for first in chunks:
             break
@@ -106,20 +152,25 @@ async def to_h264(ffmpeg: str, chunks: AsyncIterator[bytes], fmt: str, name: str
                 yield chunk
             return
         _LOGGER.debug("camera %s: converting %s video to h264", name, codec)
+        started = time.monotonic()
         proc = await asyncio.create_subprocess_exec(
             ffmpeg, "-hide_banner", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0", "-copyts",
             "-f", fmt, "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "ultrafast",
             "-tune", "zerolatency", "-c:a", "copy", "-f", "mp4", "-avoid_negative_ts", "disabled", "-frag_duration", "500000",
             "-movflags", "frag_keyframe+empty_moov+default_base_moof+frag_discont", "pipe:1",
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        errors = asyncio.ensure_future(stderr_tail(proc.stderr))
 
         async def pump() -> None:
+            nonlocal sent
             try:
                 with suppress(BrokenPipeError, ConnectionResetError):
                     proc.stdin.write(first)
+                    sent = len(first)
                     async for chunk in chunks:
                         await proc.stdin.drain()
                         proc.stdin.write(chunk)
+                        sent += len(chunk)
             finally:
                 proc.stdin.close()
 
@@ -128,9 +179,9 @@ async def to_h264(ffmpeg: str, chunks: AsyncIterator[bytes], fmt: str, name: str
         while not _has_moov(init) and (chunk := await proc.stdout.read(65536)):
             init += chunk
         if _has_moov(init):
-            yield init
+            yield out.feed(init)
             while chunk := await proc.stdout.read(65536):
-                yield chunk
+                yield out.feed(chunk)
         if feed.done():
             feed.result()
     finally:
@@ -141,6 +192,10 @@ async def to_h264(ffmpeg: str, chunks: AsyncIterator[bytes], fmt: str, name: str
             await asyncio.wait([feed])
         if proc:
             await proc.wait()
+            took = time.monotonic() - started
+            _LOGGER.debug("camera %s: h264 conversion of %s ended with code %s after %.1f s, %d bytes in, %d bytes out, "
+                          "%.1f s of video, %.2fx real time, ffmpeg: %s", name, codec, proc.returncode, took, sent, out.size,
+                          out.seconds, out.seconds / took if took else 0, await errors or "no errors")
         await chunks.aclose()
 
 

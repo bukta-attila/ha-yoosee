@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from .gwell.audio import stderr_tail
+
 
 class ExportError(Exception):
     pass
@@ -93,6 +95,7 @@ async def join(ffmpeg: str, parts: list[Path], out: Path) -> None:
     proc = await asyncio.create_subprocess_exec(
         ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst),
         "-c", "copy", "-movflags", "+faststart", "-y", str(out),
-        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    errors = await stderr_tail(proc.stderr)
     if await proc.wait() != 0:
-        raise ExportError("ffmpeg could not join the parts")
+        raise ExportError(f"ffmpeg could not join the parts, code {proc.returncode}: {errors or 'no output'}")

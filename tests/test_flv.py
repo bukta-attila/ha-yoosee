@@ -2,7 +2,9 @@ import asyncio
 import json
 import struct
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 import _support
 from gwell import audio, av, flv
@@ -125,6 +127,20 @@ class AudioTest(unittest.TestCase):
         self.assertGreater(len(got), 85)
         self.assertGreater(got[-1][0], 60_000_000)
         self.assertTrue(all(a for _, a in got))
+
+    def test_encoder_failure_is_logged(self):
+        async def run():
+            enc = audio.AacEncoder(str(ffmpeg), lambda pts, aac: None)
+            await enc.start()
+            await asyncio.wait_for(enc._reader, 30)
+            await enc.close()
+
+        with tempfile.TemporaryDirectory() as d, self.assertLogs("gwell.audio", "DEBUG") as logs:
+            ffmpeg = Path(d, "ffmpeg")
+            ffmpeg.write_text('#!/bin/sh\nexec ffmpeg -no_such_option "$@"\n')
+            ffmpeg.chmod(0o755)
+            asyncio.run(run())
+        self.assertRegex(logs.output[-1], r"ended after 0 frames with code [1-9]\d*, ffmpeg: .*no_such_option")
 
     def test_flv_with_audio(self):
         src = list(av.parse_stream([av_blob()]))

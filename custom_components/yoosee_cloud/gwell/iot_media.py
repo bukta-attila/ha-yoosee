@@ -131,6 +131,7 @@ class MediaParser:
         self._buf = bytearray()
         self._version = 0
         self._video = "h264"
+        self._audio: str | None = None
         self._fragments: dict[int, bytearray] = {}
         self.skipped = 0
 
@@ -159,6 +160,7 @@ class MediaParser:
         fmt = StreamFormat(None if video is None else _codec(VIDEO_CODECS, video),
                            None if audio is None else _codec(AUDIO_CODECS, audio), detail)
         self._video = fmt.video or self._video
+        self._audio = fmt.audio or self._audio
         return fmt
 
     def _picture(self, pts: int, data: bytes) -> VideoUnit:
@@ -202,7 +204,7 @@ class MediaParser:
             frames.append(bytes(b[o:o + length]))
             o += length
         if frames:
-            out.append(AudioUnit(audio_pts, tuple(frames)))
+            out.append(AudioUnit(audio_pts, tuple(frames), self._audio))
         if size:
             out.append(self._picture(pts, bytes(b[o:o + size])))
         return total
@@ -232,7 +234,7 @@ class MediaParser:
                     if o + 8 > len(b):
                         return
                     length, delta = struct.unpack_from("<HI", b, o)
-                    out.append(AudioUnit(pts + delta, (b[o + 8:o + 8 + length],)))
+                    out.append(AudioUnit(pts + delta, (b[o + 8:o + 8 + length],), self._audio))
                     o += 8 + length
             elif b[8] & 2:
                 out.append(self._picture(pts, b[24:]))

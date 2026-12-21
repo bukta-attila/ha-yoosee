@@ -3,7 +3,6 @@ from __future__ import annotations
 import struct
 from collections.abc import Iterator
 
-from .audio import AAC_CONFIG
 from .av import VideoUnit
 from .fmp4 import PARAMETER_SETS, TIMESCALE, VideoMuxer, avc_config, hevc_config, video_dimensions
 
@@ -45,7 +44,7 @@ class FlvMuxer(VideoMuxer):
 
     def __init__(self) -> None:
         super().__init__()
-        self.audio = False
+        self.audio = b""
         self.head: bytes | None = None
 
     def feed(self, unit: VideoUnit) -> Iterator[tuple[bytes, bool | None]]:
@@ -70,7 +69,7 @@ class FlvMuxer(VideoMuxer):
             seq = tag(TAG_VIDEO, ts, config)
             first = self.head is None
             self.head = ((FILE_HEADER_AV if self.audio else FILE_HEADER) + metadata(*video_dimensions(params), codec, self.audio)
-                         + seq + (tag(TAG_AUDIO, ts, bytes((AAC_HEAD, 0)) + AAC_CONFIG) if self.audio else b""))
+                         + seq + (tag(TAG_AUDIO, ts, bytes((AAC_HEAD, 0)) + self.audio) if self.audio else b""))
             yield (self.head if first else seq), None
         if body:
             frame = 0x10 if unit.keyframe else 0x20

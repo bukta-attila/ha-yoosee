@@ -176,6 +176,7 @@ class VideoUnit:
 class AudioUnit:
     pts: int
     frames: tuple[bytes, ...]
+    codec: str | None = "amr"
 
 
 def video_units(items: Iterable[AVFrame | AVUserData]) -> Iterator[VideoUnit]:

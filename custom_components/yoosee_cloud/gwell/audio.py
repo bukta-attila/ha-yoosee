@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import logging
+import struct
 from collections.abc import Callable
 
 from .av import AUDIO_SLICE_STEP_US, AudioUnit
@@ -14,7 +15,12 @@ AMR_NO_DATA = b"\x7c"
 SAMPLE_RATE = 16000
 AAC_FRAME_US = 1024 * 1_000_000 // SAMPLE_RATE
 AAC_CONFIG = bytes((0x14, 0x08))
+AAC_RATES = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
 MAX_FILL = 750
+
+
+def aac_rate(config: bytes) -> int:
+    return AAC_RATES[(config[0] & 7) << 1 | config[1] >> 7]
 
 
 class AacEncoder:
@@ -29,7 +35,7 @@ class AacEncoder:
         self._segs: list[int] = []
         self._bases: list[int] = []
 
-    async def start(self) -> bool:
+    async def start(self) -> bytes:
         try:
             self.proc = await asyncio.create_subprocess_exec(
                 self.ffmpeg, "-hide_banner", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0",
@@ -38,10 +44,10 @@ class AacEncoder:
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         except OSError as e:
             _LOGGER.debug("audio encoder unavailable: %s", e)
-            return False
+            return b""
         self.proc.stdin.write(AMR_HEADER)
         self._reader = asyncio.ensure_future(self._read())
-        return True
+        return AAC_CONFIG
 
     def feed(self, unit: AudioUnit) -> None:
         if self.proc is None or self.proc.returncode is not None or self.proc.stdin.is_closing():
@@ -91,3 +97,27 @@ class AacEncoder:
         if self.proc and self.proc.returncode is None:
             self.proc.kill()
             await self.proc.wait()
+
+
+class AdtsReader:
+
+    def __init__(self, unit: AudioUnit, on_frame: Callable[[int, bytes], None]) -> None:
+        self.on_frame = on_frame
+        h = unit.frames[0]
+        self.config = b""
+        if len(h) > 7 and h[0] == 0xFF and h[1] & 0xF6 == 0xF0 and (h[2] >> 2 & 15) < len(AAC_RATES):
+            self.config = struct.pack(">H", ((h[2] >> 6) + 1) << 11 | (h[2] >> 2 & 15) << 7 | ((h[2] & 1) << 2 | h[3] >> 6) << 3)
+
+    async def start(self) -> bytes:
+        return self.config
+
+    def feed(self, unit: AudioUnit) -> None:
+        n = 0
+        for f in unit.frames:
+            while len(f) > 7 and f[0] == 0xFF and 9 <= (size := (f[3] & 3) << 11 | f[4] << 3 | f[5] >> 5) <= len(f):
+                self.on_frame(unit.pts + n * 1024 * 1_000_000 // aac_rate(self.config), f[7 if f[1] & 1 else 9:size])
+                f = f[size:]
+                n += 1
+
+    async def close(self) -> None:
+        pass

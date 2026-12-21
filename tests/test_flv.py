@@ -100,7 +100,7 @@ async def encode(chunks):
 
 def mux_av(aac, n=120):
     m = flv.FlvMuxer()
-    m.audio = True
+    m.audio = audio.AAC_CONFIG
     out = []
     it = iter(aac)
     nxt = next(it, None)
@@ -148,9 +148,19 @@ class AudioTest(unittest.TestCase):
         self.assertEqual((st["codec_name"], st["sample_rate"], st["channels"]), ("aac", "16000", 1))
         self.assertEqual(int(st["nb_read_frames"]), len(au))
 
+    def test_camera_adts_is_passed_through(self):
+        got = []
+        for head in ("fff9604020fffc", "fff1604020fffc"):
+            first = bytes.fromhex(head) + bytes(256)
+            unit = av.AudioUnit(1000, (first, first[:7] + bytes(range(256))), "aac")
+            reader = audio.AdtsReader(unit, lambda pts, aac: got.append((pts, aac)))
+            self.assertEqual(asyncio.run(reader.start()), bytes((0x14, 0x08)))
+            reader.feed(unit)
+        self.assertEqual(got, [(1000, bytes(256)), (65000, bytes(range(256)))] * 2)
+
     def test_audio_before_head_dropped(self):
         m = flv.FlvMuxer()
-        m.audio = True
+        m.audio = audio.AAC_CONFIG
         self.assertIsNone(m.feed_audio(0, b"x"))
         list(m.feed(units(1)[0]))
         self.assertIsNone(m.feed_audio(m._origin_us - 1, b"x"))

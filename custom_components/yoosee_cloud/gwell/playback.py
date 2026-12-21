@@ -5,7 +5,7 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 
 from . import mtp
-from .audio import AacEncoder
+from .audio import AacEncoder, AdtsReader
 from .av import AudioUnit, AVFrame, AVParser, AVUserData, VideoUnit, is_keyframe
 from .client import GwellError, MediaSession
 from .fmp4 import Fmp4Muxer
@@ -52,11 +52,15 @@ async def units_fmp4(gen: AsyncIterator[VideoUnit | AudioUnit], offset_s: int, f
     enc = None
     pending: list[VideoUnit] = []
     out: list[bytes] = []
+
+    def on_aac(pts: int, aac: bytes) -> None:
+        out.extend(mux.feed_audio(pts, aac))
+
     try:
         async for unit in gen:
             if isinstance(unit, AudioUnit):
                 if enc is None and mux.params is None:
-                    enc = AacEncoder(ffmpeg, lambda pts, aac: out.extend(mux.feed_audio(pts, aac)))
+                    enc = AdtsReader(unit, on_aac) if unit.codec == "aac" else AacEncoder(ffmpeg, on_aac)
                     mux.audio = await enc.start()
                 if mux.audio:
                     enc.feed(unit)

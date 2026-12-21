@@ -35,6 +35,20 @@ def hevc_units(seconds: int = 6, size: str = "1920x1080") -> tuple[bytes, ...]:
     return tuple(HEVC_AUD + p for p in r.stdout.split(HEVC_AUD) if p)
 
 
+@functools.lru_cache(maxsize=None)
+def adts_frames(seconds: int = 6) -> tuple[bytes, ...]:
+    r = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=16000:duration={seconds}",
+         "-ac", "1", "-c:a", "aac", "-f", "adts", "-"],
+        capture_output=True, check=True, timeout=120)
+    out, i = [], 0
+    while i < len(r.stdout):
+        n = (r.stdout[i + 3] & 3) << 11 | r.stdout[i + 4] << 3 | r.stdout[i + 5] >> 5
+        out.append(r.stdout[i:i + n])
+        i += n
+    return tuple(out)
+
+
 def frame(video: bytes, pts_us: int, slices: tuple[bytes, ...] = (AUDIO_SLICE,), pts2_us: int | None = None,
           version: int = 0) -> bytes:
     pts2 = pts_us if pts2_us is None else pts2_us

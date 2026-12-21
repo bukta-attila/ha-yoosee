@@ -4,7 +4,7 @@ import struct
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from .audio import AAC_CONFIG, SAMPLE_RATE
+from .audio import aac_rate
 from .av import VideoUnit
 
 TIMESCALE = 90000
@@ -209,7 +209,7 @@ def _trak(track: int, w: int, h: int, timescale: int, handler: bytes, name: byte
     return _box(b"trak", tkhd, mdia)
 
 
-def init_segment(params: tuple[bytes, ...], audio: bool = False) -> bytes:
+def init_segment(params: tuple[bytes, ...], audio: bytes = b"") -> bytes:
     w, h = video_dimensions(params)
     if len(params) == 3:
         kind, config = b"hvc1", _box(b"hvcC", hevc_config(params))
@@ -222,10 +222,10 @@ def init_segment(params: tuple[bytes, ...], audio: bool = False) -> bytes:
     trex = [_full(b"trex", 0, 0, struct.pack(">IIIII", 1, 1, 0, 0, 0))]
     if audio:
         esds = _full(b"esds", 0, 0, _desc(3, struct.pack(">HB", 2, 0),
-                                          _desc(4, bytes((0x40, 0x15)), bytes(11), _desc(5, AAC_CONFIG)), _desc(6, b"\x02")))
-        mp4a = _box(b"mp4a", bytes(6), struct.pack(">H", 1), bytes(8), struct.pack(">HHHHI", 1, 16, 0, 0, SAMPLE_RATE << 16),
+                                          _desc(4, bytes((0x40, 0x15)), bytes(11), _desc(5, audio)), _desc(6, b"\x02")))
+        mp4a = _box(b"mp4a", bytes(6), struct.pack(">H", 1), bytes(8), struct.pack(">HHHHI", 1, 16, 0, 0, aac_rate(audio) << 16),
                     esds)
-        traks.append(_trak(2, 0, 0, SAMPLE_RATE, b"soun", b"Audio\x00", _full(b"smhd", 0, 0, bytes(4)), mp4a))
+        traks.append(_trak(2, 0, 0, aac_rate(audio), b"soun", b"Audio\x00", _full(b"smhd", 0, 0, bytes(4)), mp4a))
         trex.append(_full(b"trex", 0, 0, struct.pack(">IIIII", 2, 1, 0, 0, 0)))
     mvhd = _full(b"mvhd", 0, 0, bytes(8), struct.pack(">II", 1000, 0), struct.pack(">IH", 0x10000, 0x100),
                  bytes(10), _MATRIX, bytes(24), struct.pack(">I", len(traks) + 1))
@@ -297,7 +297,7 @@ class Fmp4Muxer(VideoMuxer):
         super().__init__(start_s)
         self.max_samples = max_samples
         self.codec: str | None = None
-        self.audio = False
+        self.audio = b""
         self._pending: list[_Sample] = []
         self._audio: list[_Sample] = []
         self._seq = 0
@@ -327,7 +327,8 @@ class Fmp4Muxer(VideoMuxer):
     def feed_audio(self, pts_us: int, aac: bytes) -> Iterator[bytes]:
         if not self.audio or self.params is None or pts_us < self._origin_us:
             return
-        dts = self.start * SAMPLE_RATE // TIMESCALE + (pts_us - self._origin_us + self._shift_us) * SAMPLE_RATE // 1_000_000
+        rate = aac_rate(self.audio)
+        dts = self.start * rate // TIMESCALE + (pts_us - self._origin_us + self._shift_us) * rate // 1_000_000
         if self._audio:
             dts = max(dts, self._audio[-1].dts + AAC_SAMPLES)
         if len(self._audio) >= self.max_samples:

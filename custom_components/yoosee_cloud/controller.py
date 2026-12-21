@@ -23,7 +23,7 @@ from .const import (
     SUBENTRY_CAMERA,
 )
 from .gwell import gute, iot_playback
-from .gwell.audio import AacEncoder
+from .gwell.audio import AacEncoder, AdtsReader
 from .gwell.av import AudioUnit
 from .gwell.client import GwellClient, GwellError, SessionExpired
 from .gwell.flv import FlvMuxer
@@ -528,7 +528,7 @@ class Controller:
                                       data[:32].hex())
                     if isinstance(unit, AudioUnit):
                         if enc is None and mux.head is None:
-                            enc = AacEncoder(self.ffmpeg, on_aac)
+                            enc = AdtsReader(unit, on_aac) if unit.codec == "aac" else AacEncoder(self.ffmpeg, on_aac)
                             mux.audio = await enc.start()
                         if mux.audio:
                             enc.feed(unit)

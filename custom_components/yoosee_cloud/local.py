@@ -82,6 +82,16 @@ async def rtsp_ts(ffmpeg: str, url: str) -> AsyncIterator[bytes]:
         _LOGGER.debug("local RTSP ended with code %s after %d bytes", await proc.wait(), size)
 
 
+def _has_moov(data: bytes) -> bool:
+    i = 0
+    while i + 8 <= len(data):
+        end = i + int.from_bytes(data[i:i + 4], "big")
+        if data[i + 4:i + 8] == b"moov":
+            return end <= len(data)
+        i = end
+    return False
+
+
 async def to_h264(ffmpeg: str, chunks: AsyncIterator[bytes], fmt: str, name: str) -> AsyncIterator[bytes]:
     proc = feed = None
     try:
@@ -114,8 +124,13 @@ async def to_h264(ffmpeg: str, chunks: AsyncIterator[bytes], fmt: str, name: str
                 proc.stdin.close()
 
         feed = asyncio.ensure_future(pump())
-        while chunk := await proc.stdout.read(65536):
-            yield chunk
+        init = b""
+        while not _has_moov(init) and (chunk := await proc.stdout.read(65536)):
+            init += chunk
+        if _has_moov(init):
+            yield init
+            while chunk := await proc.stdout.read(65536):
+                yield chunk
         if feed.done():
             feed.result()
     finally:

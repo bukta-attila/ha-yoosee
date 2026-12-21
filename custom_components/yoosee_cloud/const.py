@@ -20,7 +20,7 @@ ENTRY_VERSION = 2
 
 PANEL_URL = "yoosee-cloud"
 PANEL_ELEMENT = "yoosee-cloud-panel"
-PANEL_VERSION = 28
+PANEL_VERSION = 29
 STATIC_URL = f"/{DOMAIN}_static"
 STREAM_URL = f"/api/{DOMAIN}/stream"
 LIVE_URL = f"/api/{DOMAIN}/live"

@@ -149,6 +149,19 @@ class H264Test(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((codec, rate, channels), ("aac", "16000", "1"))
             self.assertGreater(int(frames), 25)
 
+    async def test_first_chunk_holds_the_whole_init(self):
+        spawn = asyncio.create_subprocess_exec
+
+        async def trickle(*args, **kwargs):
+            proc = await spawn(*args, **kwargs)
+            read = proc.stdout.read
+            proc.stdout.read = lambda n: read(min(n, 16))
+            return proc
+
+        with mock.patch("asyncio.create_subprocess_exec", trickle):
+            out = [c async for c in local.to_h264("ffmpeg", _source(Fmp4Muxer(), "hevc", hevc_units(2, "640x360")), "mp4", "Cam")]
+        self.assertTrue(codec_from_init(out[0]).startswith("avc1"))
+
     async def test_keeps_h264(self):
         units = h264_units(2, "640x360")
         want = b"".join([c async for c in _source(Fmp4Muxer(), "h264", units)])

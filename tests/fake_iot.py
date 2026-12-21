@@ -20,6 +20,7 @@ class FakeServer(asyncio.DatagramProtocol):
         self.token, self.kick, self.key, self.camera, self.error = token, kick, None, camera, error
         self.foreign = foreign
         self.receipts = []
+        self.unacked = set()
         self.seen, self.heartbeat = [], asyncio.get_running_loop().create_future()
 
     def connection_made(self, transport):
@@ -30,7 +31,16 @@ class FakeServer(asyncio.DatagramProtocol):
         plain = iot._plain(magic, ftype, peer, seq, opt, body)
         if ref is not None:
             struct.pack_into("<I", plain, 0x10, ref)
-        self.transport.sendto(iot._seal(plain, self.key) if opt >> 16 & 3 else bytes(plain), addr)
+        wire = iot._seal(plain, self.key) if opt >> 16 & 3 else bytes(plain)
+        self.transport.sendto(wire, addr)
+        if ftype == iot.FT_INNER and opt & iot.OPT_NEED_ACK:
+            self.unacked.add(seq)
+            asyncio.get_running_loop().call_later(0.6, self.resend, addr, seq, wire)
+
+    def resend(self, addr, seq, wire):
+        if seq in self.unacked and not self.transport.is_closing():
+            self.transport.sendto(wire, addr)
+            asyncio.get_running_loop().call_later(0.6, self.resend, addr, seq, wire)
 
     def datagram_received(self, data, addr):
         if data[:1] == iot_media.MTP_MAGIC:
@@ -39,6 +49,8 @@ class FakeServer(asyncio.DatagramProtocol):
         f = iot.decode(data, self.key)
         self.seen.append((f.type, bool(f.opt & iot.OPT_ACK), f.magic))
         if f.opt & iot.OPT_ACK:
+            if f.type == iot.FT_INNER:
+                self.unacked.discard(f.seq)
             return
         resp = f.magic, f.type + 1, f.peer_id, 1000 + len(self.seen)
         if f.type == iot.FT_LIST:

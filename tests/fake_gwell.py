@@ -40,9 +40,10 @@ class _Udp(asyncio.DatagramProtocol):
 
 class FakeServer:
 
-    def __init__(self, account, camera):
+    def __init__(self, account, camera, cameras=None):
         self.acc = account
-        self.camera = camera
+        self.cameras = cameras or {DEV_ID: camera}
+        self.dev_records = {}
         self.rnd = random.Random(1)
         self.n, self.d = rsa_key(self.rnd)
         self.key = None
@@ -116,38 +117,41 @@ class FakeServer:
             self.resp(p, struct.pack("<II", DEV_ID, 1) + bytes(8), addr, mode=2)
         elif sub == cloud.ST_MESG:
             dest, src, _, _, msg_id = struct.unpack_from("<IIHHI", body, 0)
-            assert dest == DEV_ID and p[0x16] & 1
+            assert dest in self.cameras and p[0x16] & 1
             payload = body[20:]
             self.mesg_payloads.append((body[16:20], payload))
             if payload[0] == gute.CMD_RECORD_LIST:
                 start, end = gute.parse_record_list_request(payload)
                 end += timedelta(minutes=1)
-                page = sorted((r for r in self.records if start <= r[0] < end), reverse=True)[:64]
+                records = self.dev_records.get(dest, self.records)
+                page = sorted((r for r in records if start <= r[0] < end), reverse=True)[:64]
                 descs = b"".join(gute.build_descriptor(t) for t, _ in page)
                 rep = bytes((4, 1, 0, len(page))) + descs + b"".join(struct.pack("<H", d) for _, d in page)
             else:
                 rep = bytes((0xFA, 25, 1, 2)) + struct.pack("<HBBHBB", 2026, 11, 16, 2026, 11, 17) + bytes(12)
-            out = struct.pack("<IIHHI", src, DEV_ID, 0, 0x48, 0x473C) + rep
+            out = struct.pack("<IIHHI", src, dest, 0, 0x48, 0x473C) + rep
             self.tr.sendto(self._frame(cloud.ST_MESG, out, opt=0x04), addr)
         elif sub == cloud.ST_CALLING:
             self.calls += 1
             link, caller, callee = struct.unpack_from("<IQQ", body, 0)
-            assert callee == DEV_ID and struct.unpack_from("<I", body, 0x50)[0] == self.camera.password_enc
-            self.camera.link = link
+            camera = self.cameras[callee]
+            assert struct.unpack_from("<I", body, 0x50)[0] == camera.password_enc
+            camera.link = link
             cb = bytearray(0x50 + 16)
             struct.pack_into("<IQQ", cb, 0, link, caller, callee)
-            struct.pack_into(">H", cb, 0x34, self.camera.port)
+            struct.pack_into(">H", cb, 0x34, camera.port)
             cb[0x38:0x3C] = bytes((127, 0, 0, 1))
             struct.pack_into("<H", cb, 0x4E, 1)
-            struct.pack_into("<IIHH", cb, 0x50, 5101, 0, 7, self.camera.port + 1)
+            struct.pack_into("<IIHH", cb, 0x50, 5101, 0, 7, camera.port + 1)
             cb[0x5C:0x60] = bytes((127, 0, 0, 1))
             self.tr.sendto(self._frame(cloud.ST_CALL_PARAMS, bytes(cb), opt=0x04), addr)
 
 
 class FakeCamera:
 
-    def __init__(self, password_enc, av_source):
+    def __init__(self, password_enc, av_source, dev_id=DEV_ID):
         self.password_enc = password_enc
+        self.dev_id = dev_id
         self.av = av_source
         self.link = None
         self.peer = None
@@ -182,7 +186,7 @@ class FakeCamera:
                 if self.k_ctrl is None:
                     self.k_ctrl = kcp.KCP(p.link_id | 0x80000000, self.out)
                     self.k_media = kcp.KCP(p.link_id & 0x7FFFFFFF, self.out)
-                self.tr.sendto(relay.build(relay.TYPE_DIRECT_CTRL, relay.build_ping(relay.pong_for(p, DEV_ID, False))), addr)
+                self.tr.sendto(relay.build(relay.TYPE_DIRECT_CTRL, relay.build_ping(relay.pong_for(p, self.dev_id, False))), addr)
             return
         self.k_ctrl.input(f.payload)
         self.k_media.input(f.payload)

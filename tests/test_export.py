@@ -65,7 +65,7 @@ class ExportTest(unittest.TestCase):
         srv = FakeServer(acc, cam)
         await srv.start()
         real = ctl.GwellClient
-        ctl.GwellClient = lambda a, d, p: real(a, d, p, hosts=("127.0.0.1",), listsrv_port=srv.port)
+        ctl.GwellClient = lambda a: real(a, hosts=("127.0.0.1",), listsrv_port=srv.port)
         real_fetch, real_parse = ctl.fetch_device_list, ctl.parse_device_password
 
         async def fake_fetch(*a):

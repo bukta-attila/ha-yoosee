@@ -25,7 +25,7 @@ from .const import (
 from .gwell import gute, iot_playback
 from .gwell.audio import AacEncoder, AdtsReader
 from .gwell.av import AudioUnit
-from .gwell.client import GwellClient, GwellError, SessionExpired
+from .gwell.client import Camera, GwellClient, GwellError, SessionExpired
 from .gwell.flv import FlvMuxer
 from .gwell.iot import is_iot_device
 from .gwell.iot_call import IotCall
@@ -54,6 +54,7 @@ class Account:
         self._iot_lock = asyncio.Lock()
         self._iot_users = 0
         self.connecting = asyncio.Lock()
+        self._gwell: GwellClient | None = None
         self.options = dict(entry.options)
         subentries = camera_subentries(entry)
         self.subentry_state = {sid: dict(s.data) for sid, s in subentries.items()}
@@ -142,14 +143,35 @@ class Account:
             finally:
                 await call.close()
 
-    async def release(self, keep: Controller) -> None:
-        for c in self.cameras.values():
-            if c is not keep and c.client:
-                await c.shutdown()
+    async def gwell(self) -> GwellClient:
+        async with self.connecting:
+            if self._gwell and self._gwell.alive:
+                return self._gwell
+            if self._gwell:
+                await self._gwell.stop()
+                self._gwell = None
+            for force in (False, True):
+                c = GwellClient(await self.account(force))
+                try:
+                    await c.start()
+                except SessionExpired:
+                    if force:
+                        raise
+                    continue
+                self._gwell = c
+                return c
+        raise GwellError("unreachable")
+
+    async def gwell_idle(self) -> None:
+        async with self.connecting:
+            if self._gwell and not self._gwell.cameras:
+                await self._gwell.stop()
+                self._gwell = None
 
     async def shutdown(self) -> None:
         for c in self.cameras.values():
             await c.shutdown()
+        await self.gwell_idle()
 
 
 class Controller:
@@ -160,7 +182,7 @@ class Controller:
         self.subentry = subentry
         self.dev_id = dev_id
         self._device_password: str | None = None
-        self.client: GwellClient | None = None
+        self.client: Camera | None = None
         self._lock = asyncio.Lock()
         self._cache: dict[str, tuple[float, object]] = {}
         self._last_use = time.monotonic()
@@ -239,41 +261,28 @@ class Controller:
         return self._live is not None and not self._live.done()
 
     def _busy(self) -> bool:
-        return any(c._active and not c._active.done() for c in self.hub.cameras.values())
+        return self._active is not None and not self._active.done()
 
-    async def _client(self) -> GwellClient:
+    async def _client(self) -> Camera:
         self._last_use = time.monotonic()
         async with self._lock:
             if self.client and self.client.alive:
                 return self.client
             if self.client:
-                await self.client.stop()
+                await self.client.close()
                 self.client = None
-            async with self.hub.connecting:
-                await self.hub.release(self)
-                self.state = "connecting"
-                acc = await self.hub.account()
+            self.state = "connecting"
+            try:
                 if self._device_password is None:
                     self._device_password = await self.hub.password(self.dev_id)
-                for force in (False, True):
-                    if force:
-                        acc = await self.hub.account(force=True)
-                    c = GwellClient(acc, self.dev_id, self._device_password)
-                    try:
-                        await c.start()
-                    except SessionExpired:
-                        if force:
-                            self.state = "error"
-                            raise
-                        continue
-                    except Exception:
-                        self.state = "error"
-                        raise
-                    self.client = c
-                    self.state = "ready"
-                    self._ensure_idle_watch()
-                    return c
-        raise GwellError("unreachable")
+                gw = await self.hub.gwell()
+            except Exception:
+                self.state = "error"
+                raise
+            self.client = gw.camera(self.dev_id, self._device_password)
+            self.state = "ready"
+            self._ensure_idle_watch()
+            return self.client
 
     def _ensure_idle_watch(self) -> None:
         if self._idle_task is None or self._idle_task.done():
@@ -291,9 +300,10 @@ class Controller:
             if idle > IDLE_CLIENT_S:
                 async with self._lock:
                     if self.client is c and not self._streams:
-                        await c.stop()
+                        await c.close()
                         self.client = None
                         self.state = "idle"
+                await self.hub.gwell_idle()
 
     def _cached(self, key: str, ttl: float):
         hit = self._cache.get(key)
@@ -365,8 +375,7 @@ class Controller:
         try:
             if old:
                 await self.stop_stream(old)
-            for c in self.hub.cameras.values():
-                await c.stop_live()
+            await self.stop_live()
             if self.is_iot:
                 file_ms, = struct.unpack("<Q", descriptor)
                 param = iot_playback.build_playback_param(file_ms, file_ms + offset_s * 1000)
@@ -603,5 +612,5 @@ class Controller:
         if self._idle_task:
             self._idle_task.cancel()
         if self.client:
-            await self.client.stop()
+            await self.client.close()
             self.client = None

@@ -37,6 +37,7 @@ def _stub_homeassistant():
 
 _stub_homeassistant()
 from yoosee_cloud import controller as ctl
+from yoosee_cloud.gwell.client import Camera
 from yoosee_cloud.const import (CONF_ACCOUNT, CONF_ACCOUNT_PASSWORD, CONF_DEVICE_ID, CONF_LOGIN_REGION, CONF_P2P,
                                 SUBENTRY_CAMERA)
 from yoosee_cloud.login import account_to_dict
@@ -86,7 +87,7 @@ class ControllerTest(unittest.TestCase):
         srv = FakeServer(acc, cam)
         await srv.start()
         real = ctl.GwellClient
-        ctl.GwellClient = lambda a, d, p: real(a, d, p, hosts=("127.0.0.1",), listsrv_port=srv.port)
+        ctl.GwellClient = lambda a: real(a, hosts=("127.0.0.1",), listsrv_port=srv.port)
         real_fetch, real_parse = ctl.fetch_device_list, ctl.parse_device_password
 
         async def fake_fetch(account, keys, account_name, region):
@@ -177,8 +178,8 @@ class ControllerTest(unittest.TestCase):
             other = ctl.Controller(account, DEV_ID + 1, _Sub(DEV_ID + 1))
             account.cameras[DEV_ID + 1] = other
             other._active = asyncio.ensure_future(asyncio.sleep(10))
-            with self.assertRaises(ctl.GwellError):
-                await consume(None, 0, 1)
+            self.assertFalse(c._busy())
+            self.assertTrue(other._busy())
             other._active.cancel()
             del account.cameras[DEV_ID + 1]
         finally:
@@ -188,26 +189,84 @@ class ControllerTest(unittest.TestCase):
             srv.close()
             cam.close()
         self.assertIsNone(c.client)
+        self.assertIsNone(account._gwell)
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg not installed")
+class TwoCamerasTest(unittest.TestCase):
+    def test_live_on_two_cameras(self):
+        asyncio.run(asyncio.wait_for(self._run(), 60))
+
+    async def _run(self):
+        acc = cloud.P2PAccount(0x81000001, 11, 22, 33, 44, "1", "2", "3", "ab" * 64, "HU")
+        pws = {DEV_ID: "offline-test-pw", DEV_ID + 1: "other-test-pw"}
+        cams = {d: FakeCamera(gw_encode_password(entry_pwd(pw)), AvSource(av_blob()), d) for d, pw in pws.items()}
+        for cam in cams.values():
+            await cam.start()
+        srv = FakeServer(acc, None, cams)
+        await srv.start()
+        real = ctl.GwellClient
+        ctl.GwellClient = lambda a: real(a, hosts=("127.0.0.1",), listsrv_port=srv.port)
+        real_fetch, real_parse = ctl.fetch_device_list, ctl.parse_device_password
+
+        async def fake_fetch(*a):
+            return {}
+
+        ctl.fetch_device_list, ctl.parse_device_password = fake_fetch, lambda r, d, u: pws[d]
+        entry = _Entry({CONF_ACCOUNT: "x", CONF_ACCOUNT_PASSWORD: "y", CONF_LOGIN_REGION: "HU",
+                        CONF_P2P: account_to_dict(acc)}, {d: {} for d in pws})
+        account = ctl.Account(_Hass(), entry)
+        a, b = account.cameras.values()
+
+        async def watch(c, limit):
+            n = 0
+            gen = c.live_stream()
+            try:
+                async for chunk in gen:
+                    n += len(chunk)
+                    if n > limit:
+                        break
+            finally:
+                await gen.aclose()
+            return n
+
+        try:
+            ta = asyncio.ensure_future(watch(a, 10 ** 9))
+            await asyncio.sleep(1.5)
+            self.assertGreater(await watch(b, 50_000), 50_000)
+            self.assertFalse(ta.done())
+            self.assertTrue(a.live)
+            self.assertIs(a.client.c, b.client.c)
+            self.assertEqual(srv.calls, 2)
+            ta.cancel()
+            await asyncio.wait([ta])
+            await asyncio.wait([a._live, b._live])
+        finally:
+            await account.shutdown()
+            ctl.GwellClient = real
+            ctl.fetch_device_list, ctl.parse_device_password = real_fetch, real_parse
+            srv.close()
+            for cam in cams.values():
+                cam.close()
+        self.assertIsNone(account._gwell)
 
 
 class ClientRaceTest(unittest.IsolatedAsyncioTestCase):
-    async def test_cameras_never_share_the_account_at_once(self):
-        running, peak = set(), []
+    async def test_cameras_share_one_account_session(self):
+        made = []
 
         class Client:
-            def __init__(self, acc, dev_id, password):
+            def __init__(self, acc):
                 self.alive = False
-                self.media = None
+                self.cameras = {}
+                made.append(self)
 
             async def start(self):
-                running.add(self)
-                peak.append(len(running))
                 await asyncio.sleep(0.05)
                 self.alive = True
 
-            async def stop(self):
-                running.discard(self)
-                self.alive = False
+            def camera(self, dev_id, password):
+                return self.cameras.setdefault(dev_id, types.SimpleNamespace(alive=True, dev_id=dev_id))
 
         async def ready(*args, **kwargs):
             return "pw"
@@ -216,9 +275,53 @@ class ClientRaceTest(unittest.IsolatedAsyncioTestCase):
         account.account = account.password = ready
         real, ctl.GwellClient = ctl.GwellClient, Client
         self.addCleanup(setattr, ctl, "GwellClient", real)
-        await asyncio.gather(*(c._client() for c in account.cameras.values()))
-        self.assertEqual(max(peak), 1)
-        self.assertEqual(len(running), 1)
+        links = await asyncio.gather(*(c._client() for c in account.cameras.values()))
+        self.assertEqual(len(made), 1)
+        self.assertEqual(sorted(made[0].cameras), [DEV_ID, DEV_ID + 1])
+        self.assertEqual([l.dev_id for l in links], [DEV_ID, DEV_ID + 1])
+
+    async def test_lost_heartbeat_keeps_client_with_open_media(self):
+        made = []
+
+        class Client:
+            def __init__(self, acc):
+                self.alive = True
+                self.cameras = {}
+                made.append(self)
+
+            async def start(self):
+                pass
+
+            async def stop(self):
+                self.alive = False
+
+        account = ctl.Account(_Hass(), _Entry({}, {DEV_ID: {}}))
+
+        async def ready(*args, **kwargs):
+            return "pw"
+
+        account.account = ready
+        real, ctl.GwellClient = ctl.GwellClient, Client
+        self.addCleanup(setattr, ctl, "GwellClient", real)
+        first = await account.gwell()
+        first.alive = False
+        first.cameras[DEV_ID] = types.SimpleNamespace(media=object())
+        self.assertIs(await account.gwell(), first)
+        first.cameras[DEV_ID].media = None
+        self.assertIsNot(await account.gwell(), first)
+        self.assertEqual(len(made), 2)
+
+
+class FailWaitersTest(unittest.IsolatedAsyncioTestCase):
+    async def test_closed_camera_fails_pending_query(self):
+        acc = cloud.P2PAccount(0x81000001, 11, 22, 33, 44, "1", "2", "3", "ab" * 64, "HU")
+        client = ctl.GwellClient(acc)
+        cam = client.cameras[DEV_ID] = Camera(client, DEV_ID, "123")
+        fut = asyncio.get_running_loop().create_future()
+        cam._mesg_waiters[1] = fut
+        await cam.close()
+        with self.assertRaises(ctl.GwellError):
+            fut.result()
 
 
 if __name__ == "__main__":

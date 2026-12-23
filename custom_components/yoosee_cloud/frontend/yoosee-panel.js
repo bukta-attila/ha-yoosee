@@ -103,8 +103,8 @@ ha-icon{--mdc-icon-size:22px;display:flex}
 .shade.dcal{background:transparent;display:block;animation:fd .15s}
 .dcalbox{position:fixed;width:320px;max-width:calc(100vw - 24px);max-height:76vh;overflow:auto;background:var(--sh);border-radius:16px;padding:14px 16px;display:flex;flex-direction:column;gap:12px;box-shadow:0 12px 44px rgba(0,0,0,.5);animation:pop .16s ease}
 @keyframes pop{from{opacity:0;transform:scale(.96)}}
-.shade{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:5;display:flex;justify-content:center;align-items:flex-end;animation:fd .28s}
-.sheet{width:100%;max-width:480px;background:var(--sh);border-radius:24px 24px 0 0;padding:10px 20px calc(22px + var(--safe-area-inset-bottom,0px));display:flex;flex-direction:column;gap:16px;max-height:88%;overflow:auto;animation:up .36s cubic-bezier(.32,.72,0,1)}
+.shade{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:5;touch-action:none;display:flex;justify-content:center;align-items:flex-end;animation:fd .28s}
+.sheet{width:100%;max-width:480px;background:var(--sh);border-radius:24px 24px 0 0;padding:10px 20px calc(22px + var(--safe-area-inset-bottom,0px));display:flex;flex-direction:column;gap:16px;max-height:88%;overflow:auto;touch-action:none;animation:up .36s cubic-bezier(.32,.72,0,1)}
 @keyframes fd{from{opacity:0}}
 @keyframes up{from{transform:translateY(100%)}}
 .grab{width:40px;height:4px;border-radius:2px;background:var(--ln);margin:0 auto}
@@ -248,6 +248,7 @@ class YooseePanel extends HTMLElement {
     document.addEventListener('visibilitychange', () => (document.hidden ? this.stopLive() : this.sync()));
     this.zBind();
     this.xBind();
+    this.calBind();
     new ResizeObserver(() => this.zResize()).observe(this.scr);
     this.cams = (await this._hass.callWS({ type: 'yoosee_cloud/cameras' })).cameras;
     this.csel.hidden = this.cams.length < 2;
@@ -1036,6 +1037,39 @@ class YooseePanel extends HTMLElement {
     };
     g.addEventListener('pointerup', end);
     g.addEventListener('pointercancel', end);
+  }
+
+  calBind() {
+    const sh = this.sh;
+    let s = null, moved = false;
+    sh.addEventListener('pointerdown', e => {
+      const el = sh.querySelector('.sheet');
+      moved = false;
+      if (el) s = { id: e.pointerId, y: e.clientY, top: el.scrollTop, dy: 0, el };
+    });
+    sh.addEventListener('pointermove', e => {
+      if (!s || e.pointerId !== s.id) return;
+      const st = s.top - (e.clientY - s.y);
+      if (Math.abs(e.clientY - s.y) > 8) moved = true;
+      s.el.scrollTop = Math.max(0, st);
+      s.dy = Math.max(0, -st);
+      s.el.style.transition = 'none';
+      s.el.style.transform = `translateY(${s.dy}px)`;
+    });
+    const end = e => {
+      if (!s || e.pointerId !== s.id) return;
+      const { el, dy } = s;
+      s = null;
+      el.style.transition = 'transform .26s cubic-bezier(.2,.8,.2,1)';
+      if (dy <= 70) { el.style.transform = ''; return; }
+      el.style.transform = 'translateY(100%)';
+      el.parentNode.style.transition = 'opacity .26s';
+      el.parentNode.style.opacity = '0';
+      setTimeout(() => { this.cal = null; this.render(); }, 260);
+    };
+    sh.addEventListener('pointerup', end);
+    sh.addEventListener('pointercancel', end);
+    sh.addEventListener('click', e => { if (moved) e.stopPropagation(); }, true);
   }
 
   wake() {

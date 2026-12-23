@@ -145,7 +145,7 @@ class Account:
 
     async def gwell(self) -> GwellClient:
         async with self.connecting:
-            if self._gwell and self._gwell.alive:
+            if self._gwell and (self._gwell.alive or any(c.media for c in self._gwell.cameras.values())):
                 return self._gwell
             if self._gwell:
                 await self._gwell.stop()

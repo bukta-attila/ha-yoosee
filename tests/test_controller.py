@@ -37,6 +37,7 @@ def _stub_homeassistant():
 
 _stub_homeassistant()
 from yoosee_cloud import controller as ctl
+from yoosee_cloud.gwell.client import Camera
 from yoosee_cloud.const import (CONF_ACCOUNT, CONF_ACCOUNT_PASSWORD, CONF_DEVICE_ID, CONF_LOGIN_REGION, CONF_P2P,
                                 SUBENTRY_CAMERA)
 from yoosee_cloud.login import account_to_dict
@@ -278,6 +279,49 @@ class ClientRaceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(made), 1)
         self.assertEqual(sorted(made[0].cameras), [DEV_ID, DEV_ID + 1])
         self.assertEqual([l.dev_id for l in links], [DEV_ID, DEV_ID + 1])
+
+    async def test_lost_heartbeat_keeps_client_with_open_media(self):
+        made = []
+
+        class Client:
+            def __init__(self, acc):
+                self.alive = True
+                self.cameras = {}
+                made.append(self)
+
+            async def start(self):
+                pass
+
+            async def stop(self):
+                self.alive = False
+
+        account = ctl.Account(_Hass(), _Entry({}, {DEV_ID: {}}))
+
+        async def ready(*args, **kwargs):
+            return "pw"
+
+        account.account = ready
+        real, ctl.GwellClient = ctl.GwellClient, Client
+        self.addCleanup(setattr, ctl, "GwellClient", real)
+        first = await account.gwell()
+        first.alive = False
+        first.cameras[DEV_ID] = types.SimpleNamespace(media=object())
+        self.assertIs(await account.gwell(), first)
+        first.cameras[DEV_ID].media = None
+        self.assertIsNot(await account.gwell(), first)
+        self.assertEqual(len(made), 2)
+
+
+class FailWaitersTest(unittest.IsolatedAsyncioTestCase):
+    async def test_closed_camera_fails_pending_query(self):
+        acc = cloud.P2PAccount(0x81000001, 11, 22, 33, 44, "1", "2", "3", "ab" * 64, "HU")
+        client = ctl.GwellClient(acc)
+        cam = client.cameras[DEV_ID] = Camera(client, DEV_ID, "123")
+        fut = asyncio.get_running_loop().create_future()
+        cam._mesg_waiters[1] = fut
+        await cam.close()
+        with self.assertRaises(ctl.GwellError):
+            fut.result()
 
 
 if __name__ == "__main__":

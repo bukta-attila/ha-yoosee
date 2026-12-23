@@ -119,9 +119,7 @@ class GwellClient:
                 pass
         self._tasks.clear()
         for d in (self._acks, self._resps, self._call_waiters):
-            for f in d.values():
-                if not f.done():
-                    f.cancel()
+            _fail(d.values())
             d.clear()
         if self._transport:
             _LOGGER.debug("p2p client stopped")
@@ -358,6 +356,13 @@ class GwellClient:
                        f"waiting for {sorted(cam._mesg_waiters)}, {len(m.payload)} bytes, {m.payload[:16].hex()}")
 
 
+def _fail(futures) -> None:
+    for f in futures:
+        if not f.done():
+            f.set_exception(GwellError("connection closed"))
+            f.exception()
+
+
 class Camera:
 
     def __init__(self, client: GwellClient, dev_id: int, device_password: str) -> None:
@@ -377,9 +382,7 @@ class Camera:
         if self.media:
             await self.media.close()
             self.media = None
-        for f in self._mesg_waiters.values():
-            if not f.done():
-                f.cancel()
+        _fail(self._mesg_waiters.values())
         self._mesg_waiters.clear()
         if self.c.cameras.get(self.dev_id) is self:
             del self.c.cameras[self.dev_id]

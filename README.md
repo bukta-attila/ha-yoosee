@@ -22,9 +22,9 @@ Unofficial Home Assistant integration for Yoosee / Gwell cameras. Not affiliated
 
 | | 8-digit ID | 10-digit ID |
 |---|---|---|
-| Live view | yes | experimental |
-| Playback | yes | experimental |
-| Save as MP4 | yes | experimental |
+| Live view | yes | yes |
+| Playback | yes | yes |
+| Save as MP4 | yes | yes |
 
 Planned: PTZ, two-way audio, motion alerts.
 
@@ -39,6 +39,8 @@ Manual: copy `custom_components/yoosee_cloud` into `config/custom_components` an
 ## Setup
 
 Settings, Devices and Services, Add Integration, Yoosee. Sign in with your Yoosee e-mail and pick the cameras.
+
+Local live view (RTSP): if you set a password under NVR Connection in the Yoosee app, enter the same one in Home Assistant. Settings, Devices and Services, Yoosee, **Camera settings** of the camera, **RTSP password**. Without it the live view falls back to the cloud.
 
 ## Report a problem
 

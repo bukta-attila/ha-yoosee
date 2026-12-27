@@ -19,7 +19,7 @@ from .cloud_devices import DeviceListError, fetch_device_list, parse_device_pass
 from .const import (
     CONF_ACCOUNT, CONF_ACCOUNT_PASSWORD, CONF_DEVICE_ID, CONF_LIVE, CONF_LOGIN_REGION, CONF_P2P, CONF_RTSP_PASSWORD,
     CONF_SOURCE, DAYLIST_IOT_DAYS, DAYLIST_SEARCH_DAYS, DISCOVERY_TTL_S, DOMAIN, EXPORT_TTL_S, IDLE_CALL_S, IDLE_CLIENT_S, KEYFRAME_TIMEOUT_S, LIST_TTL_PAST_S,
-    LIST_TTL_TODAY_S, LIVE_AUDIO_WAIT_US, LIVE_GOP_MAX, LIVE_QUEUE, RTSP_FALLBACK_S, SOURCE_AUTO, SOURCE_CLOUD,
+    LIST_TTL_TODAY_S, LIVE_AUDIO_WAIT_US, LIVE_GOP_MAX, LIVE_QUEUE, RTSP_FALLBACK_S, SOURCE_AUTO, SOURCE_CLOUD, SOURCE_LOCAL,
     SUBENTRY_CAMERA,
 )
 from .gwell import gute, iot_playback
@@ -174,6 +174,15 @@ class Account:
         await self.gwell_idle()
 
 
+async def _resume(first: bytes, gen: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    try:
+        yield first
+        async for chunk in gen:
+            yield chunk
+    finally:
+        await gen.aclose()
+
+
 class Controller:
     def __init__(self, account: Account, dev_id: int, subentry) -> None:
         self.hub = account
@@ -221,12 +230,15 @@ class Controller:
     def source(self) -> str:
         return self.subentry.data.get(CONF_SOURCE, SOURCE_AUTO)
 
-    async def rtsp_url(self, fresh: bool = False) -> str | None:
-        source = self.source
+    @property
+    def _rtsp_paused(self) -> bool:
         failed = self._rtsp_failed_at
-        if source == SOURCE_CLOUD or source == SOURCE_AUTO and failed and time.monotonic() - failed < RTSP_FALLBACK_S:
+        return self.source == SOURCE_AUTO and failed is not None and time.monotonic() - failed < RTSP_FALLBACK_S
+
+    async def rtsp_url(self, fresh: bool = False) -> str | None:
+        if self.source == SOURCE_CLOUD or self._rtsp_paused:
             return None
-        if not (host := await self.hub.address(self.dev_id, force=fresh or bool(failed))):
+        if not (host := await self.hub.address(self.dev_id, force=fresh or bool(self._rtsp_failed_at))):
             return None
         password = self.subentry.data.get(CONF_RTSP_PASSWORD)
         if not password:
@@ -452,12 +464,24 @@ class Controller:
 
     async def rtsp_stream(self, url: str) -> AsyncIterator[bytes]:
         async with self.rtsp_lock:
+            if self._rtsp_paused:
+                return
             self.rtsp_live += 1
         try:
             async for chunk in local.rtsp_ts(self.ffmpeg, url):
                 yield chunk
         finally:
             self.rtsp_live -= 1
+
+    async def live_source(self) -> tuple[AsyncIterator[bytes], str, str]:
+        if url := await self.rtsp_url():
+            gen = self.rtsp_stream(url)
+            async for first in gen:
+                return _resume(first, gen), "mpegts", "local RTSP"
+            if self.source == SOURCE_LOCAL:
+                return gen, "mpegts", "local RTSP"
+            self.rtsp_broken()
+        return self.live_stream(), "flv", "cloud"
 
     async def live_stream(self) -> AsyncIterator[bytes]:
         if self._busy():

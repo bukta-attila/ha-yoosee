@@ -3,7 +3,6 @@ from __future__ import annotations
 import hmac
 import logging
 import secrets
-from collections.abc import AsyncIterator
 from datetime import date, datetime, time, timedelta
 from time import monotonic
 from urllib.parse import quote
@@ -247,11 +246,6 @@ async def _serve(request: web.Request, gen, label: str, live: bool = False) -> w
         await gen.aclose()
 
 
-async def _live(c: Controller) -> tuple[AsyncIterator[bytes], str, str]:
-    url = await c.rtsp_url()
-    return (c.rtsp_stream(url), "mpegts", "local RTSP") if url else (c.live_stream(), "flv", "cloud")
-
-
 class StreamView(HomeAssistantView):
     url = STREAM_URL + "/{entry_id}/{device_id}/{name}"
     name = f"api:{DOMAIN}:stream"
@@ -268,7 +262,7 @@ class StreamView(HomeAssistantView):
         if c is None:
             return web.Response(status=404)
         if name == "live":
-            gen, fmt, source = await _live(c)
+            gen, fmt, source = await c.live_source()
             return await _serve(request, to_h264(c.ffmpeg, gen, fmt, c.name), "h264 live view (%s)" % source, live=True)
         if c.exporting:
             return web.Response(status=409, text="export in progress")
@@ -306,5 +300,5 @@ class LiveView(HomeAssistantView):
         c = _ctrl(request.app["hass"], entry_id, int(device_id))
         if c is None:
             return web.Response(status=404)
-        gen, _, source = await _live(c)
+        gen, _, source = await c.live_source()
         return await _serve(request, gen, "live view (%s)" % source, live=True)

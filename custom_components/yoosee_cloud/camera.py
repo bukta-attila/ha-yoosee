@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import logging
 import time
@@ -51,6 +52,7 @@ class YooseeCamera(Camera):
                                             manufacturer="Yoosee")
         self._image: bytes | None = None
         self._image_at = 0.0
+        self._image_lock = asyncio.Lock()
         self._image_seq = -1
         self._source = None
         self.stream_options = {CONF_RTSP_TRANSPORT: "udp"}
@@ -78,23 +80,24 @@ class YooseeCamera(Camera):
 
     async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes | None:
         c = self._ctrl
-        async with c.rtsp_lock:
-            if c.rtsp_live:
-                return self._image
-            if url := await c.rtsp_url():
-                if self._image and time.monotonic() - self._image_at < RTSP_SNAPSHOT_TTL_S:
+        async with self._image_lock:
+            async with c.rtsp_lock:
+                if c.rtsp_live:
                     return self._image
-                ffmpeg = get_ffmpeg_manager(self.hass).binary
-                image = await rtsp_jpeg(ffmpeg, url)
-                if not image and await c.rtsp_moved() and (url := await c.rtsp_url()):
+                if url := await c.rtsp_url():
+                    if self._image and time.monotonic() - self._image_at < RTSP_SNAPSHOT_TTL_S:
+                        return self._image
+                    ffmpeg = get_ffmpeg_manager(self.hass).binary
                     image = await rtsp_jpeg(ffmpeg, url)
-                if image:
-                    c.rtsp_ok()
-                    self._log_source("local RTSP")
-                    self._image, self._image_at = image, time.monotonic()
-                    return image
-                _LOGGER.debug("snapshot over local RTSP failed")
-                c.rtsp_broken()
+                    if not image and await c.rtsp_moved() and (url := await c.rtsp_url()):
+                        image = await rtsp_jpeg(ffmpeg, url)
+                    if image:
+                        c.rtsp_ok()
+                        self._log_source("local RTSP")
+                        self._image, self._image_at = image, time.monotonic()
+                        return image
+                    _LOGGER.debug("snapshot over local RTSP failed")
+                    c.rtsp_broken()
             if c.source == SOURCE_LOCAL:
                 return self._image
             fresh = c.keyframe_seq == self._image_seq if c.live else time.monotonic() - self._image_at < SNAPSHOT_TTL_S

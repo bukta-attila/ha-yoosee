@@ -295,6 +295,58 @@ class SourceTest(unittest.TestCase):
 
         self.assertEqual(asyncio.run(run()), (False, True, False))
 
+    def _live_source(self, source, chunks):
+        _, c = self._ctrl(source)
+
+        async def rtsp(ffmpeg, url):
+            for chunk in chunks:
+                yield chunk
+
+        async def cloud():
+            yield b"cloud"
+
+        async def run():
+            with mock.patch.object(local, "rtsp_ts", rtsp), mock.patch.object(c, "live_stream", cloud):
+                gen, fmt, name = await c.live_source()
+                return [chunk async for chunk in gen], fmt, name
+
+        return c, asyncio.run(run())
+
+    def test_live_source_keeps_working_rtsp(self):
+        c, got = self._live_source("auto", [b"a", b"b"])
+        self.assertEqual(got, ([b"a", b"b"], "mpegts", "local RTSP"))
+        self.assertIsNone(c._rtsp_failed_at)
+        self.assertEqual(c.rtsp_live, 0)
+
+    def test_live_source_uses_cloud_when_rtsp_has_no_picture(self):
+        c, got = self._live_source("auto", [])
+        self.assertEqual(got, ([b"cloud"], "flv", "cloud"))
+        self.assertIsNotNone(c._rtsp_failed_at)
+        self.assertEqual(c.rtsp_live, 0)
+
+    def test_live_source_never_uses_cloud_when_local_only(self):
+        _, got = self._live_source("local", [])
+        self.assertEqual(got, ([], "mpegts", "local RTSP"))
+
+    def test_rtsp_stream_skips_when_snapshot_just_failed(self):
+        _, c = self._ctrl("auto")
+        started = []
+
+        async def rtsp(ffmpeg, url):
+            started.append(url)
+            yield b"a"
+
+        async def run():
+            with mock.patch.object(local, "rtsp_ts", rtsp):
+                async with c.rtsp_lock:
+                    task = asyncio.ensure_future(anext(c.rtsp_stream("rtsp://x"), None))
+                    await asyncio.sleep(0)
+                    c.rtsp_broken()
+                return await task
+
+        self.assertIsNone(asyncio.run(run()))
+        self.assertEqual(started, [])
+
 
 @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg not installed")
 class RtspSnapshotTest(unittest.IsolatedAsyncioTestCase):

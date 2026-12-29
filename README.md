@@ -3,10 +3,12 @@
 <img src="https://raw.githubusercontent.com/bukta-attila/ha-yoosee/main/images/header.png" alt="Yoosee" width="420">
 
 [![HACS Default](https://img.shields.io/badge/HACS-DEFAULT-41BDF5?style=for-the-badge&logo=home-assistant&logoColor=white&labelColor=555555)](https://github.com/hacs/default)
+[![Home Assistant Custom Integration](https://img.shields.io/badge/HOME%20ASSISTANT-CUSTOM%20INTEGRATION-41BDF5?style=for-the-badge&logo=home-assistant&logoColor=white&labelColor=555555)](https://www.home-assistant.io/)
 [![Latest release](https://img.shields.io/github/v/release/bukta-attila/ha-yoosee?style=for-the-badge&logo=github&logoColor=white&label=RELEASE&labelColor=555555&color=22C55E)](https://github.com/bukta-attila/ha-yoosee/releases)
-</div>
 
 Yoosee / Gwell cameras in Home Assistant. Unofficial, not affiliated with Yoosee or Gwell.
+
+</div>
 
 <p align="center"><img src="https://raw.githubusercontent.com/bukta-attila/ha-yoosee/main/images/demo.gif" alt="Live view and SD card playback" width="640"></p>
 
@@ -36,3 +38,7 @@ Settings, Devices and Services, Add Integration, Yoosee. Sign in with your Yoose
 ## Report a problem
 
 Settings, Devices and Services, Yoosee, three-dot menu of the account, **Download diagnostics**. Attach the file to an [issue](https://github.com/bukta-attila/ha-yoosee/issues). Passwords, camera IDs, names and IP addresses are removed.
+
+## Websocket API
+
+`yoosee_cloud/days`, `recordings`, `clip`, `export`, `export_status`, `export_delete`.

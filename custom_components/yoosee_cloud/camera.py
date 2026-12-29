@@ -17,11 +17,12 @@ from .api import live_url
 from .const import CONF_DEVICE_ID, DOMAIN, RTSP_SNAPSHOT_TTL_S, SNAPSHOT_TTL_S, SOURCE_LOCAL
 from .controller import Controller, camera_subentries
 from .gwell.client import GwellError
-from .local import jpeg, rtsp_jpeg
+from .local import jpeg
 from .login import LoginUnavailable
 
 _LOGGER = logging.getLogger(__name__)
 _HA_STREAM = contextvars.ContextVar("yoosee_ha_stream", default=False)
+_PROVIDER_CHECK = contextvars.ContextVar("yoosee_provider_check", default=False)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
@@ -58,6 +59,8 @@ class YooseeCamera(Camera):
         self.stream_options = {CONF_RTSP_TRANSPORT: "udp"}
 
     async def stream_source(self) -> str | None:
+        if _PROVIDER_CHECK.get():
+            return live_url(self.hass, self._ctrl)
         url = await self._ctrl.rtsp_url(fresh=True)
         if url is None and self._ctrl.source == SOURCE_LOCAL:
             return None
@@ -67,6 +70,13 @@ class YooseeCamera(Camera):
         if self.stream and self.stream.source != plain:
             self.stream.update_source(plain)
         return live_url(self.hass, self._ctrl)
+
+    async def _async_get_supported_webrtc_provider(self, fn):
+        token = _PROVIDER_CHECK.set(True)
+        try:
+            return await super()._async_get_supported_webrtc_provider(fn)
+        finally:
+            _PROVIDER_CHECK.reset(token)
 
     async def async_create_stream(self) -> Stream | None:
         if self.stream and not self.stream.available:
@@ -87,15 +97,16 @@ class YooseeCamera(Camera):
                 if url := await c.rtsp_url():
                     if self._image and time.monotonic() - self._image_at < RTSP_SNAPSHOT_TTL_S:
                         return self._image
-                    ffmpeg = get_ffmpeg_manager(self.hass).binary
-                    image = await rtsp_jpeg(ffmpeg, url)
-                    if not image and await c.rtsp_moved() and (url := await c.rtsp_url()):
-                        image = await rtsp_jpeg(ffmpeg, url)
+                    image = await c.rtsp_snapshot(url)
+                    if not image and not c.rtsp_live and await c.rtsp_moved() and (url := await c.rtsp_url()):
+                        image = await c.rtsp_snapshot(url)
                     if image:
                         c.rtsp_ok()
                         self._log_source("local RTSP")
                         self._image, self._image_at = image, time.monotonic()
                         return image
+                    if c.rtsp_live:
+                        return self._image
                     _LOGGER.debug("snapshot over local RTSP failed")
                     c.rtsp_broken()
             if c.source == SOURCE_LOCAL:

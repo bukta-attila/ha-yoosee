@@ -59,7 +59,7 @@ ha-icon{--mdc-icon-size:22px;display:flex}
 .chp.tm{letter-spacing:.01em;font-size:12px;font-weight:500;font-variant-numeric:tabular-nums;text-transform:none}
 .chp i{width:6px;height:6px;border-radius:50%;background:var(--bad);animation:lp 2.2s ease-in-out infinite}
 @keyframes lp{0%,100%{opacity:1}50%{opacity:.35}}
-.ld{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:flex;align-items:center;gap:9px;height:36px;padding:0 15px 0 12px;border-radius:18px;font-size:13px;white-space:nowrap}
+.ld{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:flex;align-items:center;gap:9px;box-sizing:border-box;width:max-content;max-width:calc(100% - 24px);min-height:36px;padding:8px 15px 8px 12px;border-radius:18px;font-size:13px}
 .ld ha-icon,.live ha-icon{--mdc-icon-size:16px}
 .spin{width:16px;height:16px;border-radius:50%;border:2px solid rgba(255,255,255,.25);border-top-color:#fff;animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -337,11 +337,12 @@ class YooseePanel extends HTMLElement {
     if (this.c.hls) return this.hlsLive(ent, st);
     if (this.busy) return;
     this.busy = true;
-    let conf = null;
-    try { conf = (await h.callWS({ type: 'camera/webrtc/get_client_config', entity_id: ent })).configuration || {}; } catch (e) { }
+    let conf = null, err = null;
+    try { conf = (await h.callWS({ type: 'camera/webrtc/get_client_config', entity_id: ent })).configuration || {}; } catch (e) { err = await this.liveCheck(); }
     this.busy = false;
     if (ent !== this.c.live_camera) return this.sync();
     if (this.pc || this.alt || this.rec || !this.isConnected || document.hidden) return;
+    if (err) return this.liveFail('camera not found on the local network', err);
     if (!conf) { this.note('no webrtc, using the stream element'); return this.altLive(ent, st); }
     const pc = this.pc = new RTCPeerConnection(conf), q = [], ms = new MediaStream();
     let sid = null;
@@ -369,6 +370,8 @@ class YooseePanel extends HTMLElement {
     this.render();
   }
 
+  liveCheck() { return this.ws({ type: 'yoosee_cloud/live_check' }).then(r => r.error, () => null); }
+
   async rtc(pc, why) {
     const st = pc.connectionState, ice = pc.iceConnectionState, s = [...(await pc.getStats()).values()];
     if (this.pc !== pc) return;
@@ -384,7 +387,11 @@ class YooseePanel extends HTMLElement {
   async rtcErr(pc, e, ent, st) {
     const c = this.c, r = await this._hass.callWS({ type: 'yoosee_cloud/cameras' }).catch(() => ({ cameras: [] }));
     if (this.pc !== pc) return;
-    if (r.cameras.find(x => x.entry_id === c.entry_id && x.device_id === c.device_id)?.codec !== 'hevc') return this.liveFail(e);
+    if (r.cameras.find(x => x.entry_id === c.entry_id && x.device_id === c.device_id)?.codec !== 'hevc') {
+      const err = await this.liveCheck();
+      if (this.pc === pc) this.liveFail(err ? 'camera not found on the local network' : e, err);
+      return;
+    }
     this.note('webrtc failed:', e);
     this.hlsLive(ent, st);
   }
@@ -595,7 +602,7 @@ class YooseePanel extends HTMLElement {
     this.stage.classList.toggle('idle', !!this.idle && !ld);
     this.ov.innerHTML = `<div class="tl fd">${rec ? `<span class="chp gls tm">${this.tm(rec)}</span>` : this.liveOk ? `<span class="chp gls"><i></i>${t('live')}</span>` : ''}</div>
       ${ld ? `<div class="ld gls"><span class="spin"></span>${ld}</div>` : ''}
-      ${!rec && this.liveErr === 'live_err' ? `<button class="ld gls" data-a="retry">${icon('refresh')}${t('live_err')}</button>` : ''}
+      ${!rec && ['live_err', 'not_local'].includes(this.liveErr) ? `<button class="ld gls" data-a="retry">${icon('refresh')}${t(this.liveErr)}</button>` : ''}
       ${!rec && ['no_live', 'no_codec'].includes(this.liveErr) ? `<div class="ld gls">${t(this.liveErr)}</div>` : ''}
       ${rec ? `<button class="live gls fd" data-a="live">${icon('play')}${t('back_live')}</button>` : ''}
       <button class="fsx gls" data-a="fs" aria-label="${t('exit_fullscreen')}">${icon('fullscreen-exit')}</button>`;

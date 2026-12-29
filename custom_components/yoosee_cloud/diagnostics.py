@@ -105,7 +105,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
         "camera": n, "type": "IoTVideo" if c.is_iot else "Gwell", "id_digits": len(str(c.dev_id)), "source": c.source,
         "rtsp_password_set": bool(c.subentry.data.get(CONF_RTSP_PASSWORD)), "state": c.state,
         "live_view": "local" if c.rtsp_live else "cloud" if c.live else "off",
-        "local_rtsp_failed": c._rtsp_failed_at is not None, "last_live_error": c._live_error,
+        "rtsp_transport": c.rtsp_transport, "local_rtsp_failed": c._rtsp_failed_at is not None, "last_live_error": c._live_error,
         "device": models.get(str(c.dev_id), "not in the camera list"),
     } for n, c in enumerate(account.cameras.values(), 1)] if account else []
     text = "\n".join(_recorder.lines)

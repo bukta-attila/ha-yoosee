@@ -87,12 +87,33 @@ class LiveTest(unittest.TestCase):
             ffmpeg.chmod(0o755)
 
             async def run():
-                return b"".join([c async for c in local.rtsp_ts(str(ffmpeg), str(src))])
+                return b"".join([c async for c in local.rtsp_ts(str(ffmpeg), str(src), "udp")])
 
+            with self.assertLogs("yoosee_cloud.local", "DEBUG") as logs:
+                data = asyncio.run(run())
             out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,width", "-of", "csv=p=0", "-"],
-                                 input=asyncio.run(run()), capture_output=True, check=True).stdout.decode()
+                                 input=data, capture_output=True, check=True).stdout.decode()
         self.assertIn("h264,640", out)
         self.assertIn("aac", out)
+        self.assertRegex("\n".join(logs.output), r"rtsp udp: first video packet after [\d.]+ s")
+
+    def _script(self, body):
+        async def run():
+            with tempfile.TemporaryDirectory() as d:
+                ffmpeg = Path(d, "ffmpeg")
+                ffmpeg.write_text("#!/bin/sh\n" + body)
+                ffmpeg.chmod(0o755)
+                with mock.patch.object(local, "RTSP_VIDEO_WAIT_S", 0.3):
+                    return [c async for c in local.rtsp_ts(str(ffmpeg), "rtsp://x", "udp")]
+
+        return asyncio.run(run())
+
+    def test_sound_without_video_is_no_picture(self):
+        self.assertEqual(self._script("echo 'Stream mapping:' >&2\nsleep 1\necho sound\n"), [])
+
+    def test_waits_for_the_keyframe_once_video_packets_arrive(self):
+        self.assertEqual(self._script("echo 'Stream mapping:' >&2\necho '0,          0,          0,     9000,      812, 0x1f' >&2\n"
+                                      "sleep 1\necho video\n"), [b"video\n"])
 
 
 async def _source(mux, codec, units, closed=None, aac=()):
@@ -134,6 +155,21 @@ class H264Test(unittest.IsolatedAsyncioTestCase):
         codec, probe = await self.convert(_source(FlvMuxer(), "hevc", units), "flv")
         self.assertTrue(codec.startswith("avc1"))
         self.assertRegex(probe, r"^h264,640,360,[\d.]+,30$")
+
+    async def test_converts_local_rtsp_with_and_without_sound(self):
+        async def ts(sound):
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=10:d=3", "-f", "lavfi", "-i", "sine=r=8000:d=3",
+                "-map", "0:v", *(("-map", "1:a") if sound else ()), "-c:v", "libx264", "-g", "20", "-bf", "0", "-c:a", "aac", "-f", "mpegts", "pipe:1",
+                stdout=asyncio.subprocess.PIPE)
+            while chunk := await proc.stdout.read(65536):
+                yield chunk
+            await proc.wait()
+
+        for sound in (True, False):
+            _, probe = await self.convert(ts(sound), "mpegts")
+            self.assertRegex(probe, r"h264,640,360,[\d.]+,30")
+            self.assertEqual("aac" in probe, sound)
 
     async def test_logs_the_conversion(self):
         with self.assertLogs("yoosee_cloud.local", "DEBUG") as logs:
@@ -297,9 +333,11 @@ class SourceTest(unittest.TestCase):
 
     def _live_source(self, source, chunks):
         _, c = self._ctrl(source)
+        self.tried = []
 
-        async def rtsp(ffmpeg, url):
-            for chunk in chunks:
+        async def rtsp(ffmpeg, url, transport):
+            self.tried.append(transport)
+            for chunk in chunks if isinstance(chunks, list) else chunks.get(transport, []):
                 yield chunk
 
         async def cloud():
@@ -310,7 +348,39 @@ class SourceTest(unittest.TestCase):
                 gen, fmt, name = await c.live_source()
                 return [chunk async for chunk in gen], fmt, name
 
+        self.again = lambda: asyncio.run(run())
         return c, asyncio.run(run())
+
+    def test_live_source_tries_tcp_and_remembers_it(self):
+        for source in ("auto", "local"):
+            chunks = {"tcp": [b"a"]}
+            with self.assertLogs("yoosee_cloud.controller", "DEBUG") as logs:
+                c, got = self._live_source(source, chunks)
+            self.assertEqual(got, ([b"a"], "mpegts", "local RTSP"))
+            self.assertIsNone(c._rtsp_failed_at)
+            self.assertRegex("\n".join(logs.output), rf"(?s)camera {DEV}: live view has no video over rtsp udp after .*"
+                                                     rf"camera {DEV}: live view has video over rtsp tcp after")
+            self.again()
+            self.assertEqual(self.tried, ["udp", "tcp", "tcp"])
+            chunks.clear()
+            chunks["udp"] = [b"b"]
+            self.assertEqual(self.again()[0], [b"b"])
+            self.assertEqual(self.tried[3:], ["tcp", "udp"])
+
+    def test_snapshot_tries_tcp_and_remembers_it(self):
+        _, c = self._ctrl()
+        tried = []
+
+        async def snapshot(ffmpeg, url, transport):
+            tried.append(transport)
+            return b"jpg" if transport == "tcp" else None
+
+        async def run():
+            return await c.rtsp_snapshot("rtsp://x"), await c.rtsp_snapshot("rtsp://x")
+
+        with mock.patch.object(local, "rtsp_jpeg", snapshot):
+            self.assertEqual(asyncio.run(run()), (b"jpg", b"jpg"))
+        self.assertEqual(tried, ["udp", "tcp", "tcp"])
 
     def test_live_source_keeps_working_rtsp(self):
         c, got = self._live_source("auto", [b"a", b"b"])
@@ -327,12 +397,21 @@ class SourceTest(unittest.TestCase):
     def test_live_source_never_uses_cloud_when_local_only(self):
         _, got = self._live_source("local", [])
         self.assertEqual(got, ([], "mpegts", "local RTSP"))
+        self.assertEqual(self.tried, ["udp", "tcp"])
+
+    def test_live_source_never_uses_cloud_when_local_camera_is_gone(self):
+        self.addr = None
+        with self.assertLogs("yoosee_cloud.controller", "DEBUG") as logs:
+            _, got = self._live_source("local", [b"a"])
+        self.assertEqual(got, ([], "mpegts", "local RTSP"))
+        self.assertEqual(self.tried, [])
+        self.assertIn(f"camera {DEV}: no local live view, no address or password, local only", "\n".join(logs.output))
 
     def test_rtsp_stream_skips_when_snapshot_just_failed(self):
         _, c = self._ctrl("auto")
         started = []
 
-        async def rtsp(ffmpeg, url):
+        async def rtsp(ffmpeg, url, transport):
             started.append(url)
             yield b"a"
 
@@ -362,7 +441,7 @@ class RtspSnapshotTest(unittest.IsolatedAsyncioTestCase):
         port = server.sockets[0].getsockname()[1]
         try:
             with self.assertLogs("yoosee_cloud.local", "DEBUG") as logs:
-                self.assertIsNone(await local.rtsp_jpeg("ffmpeg", local.rtsp_url("127.0.0.1", "s3cret").replace(":554", f":{port}")))
+                self.assertIsNone(await local.rtsp_jpeg("ffmpeg", local.rtsp_url("127.0.0.1", "s3cret").replace(":554", f":{port}"), "udp"))
         finally:
             server.close()
         text = "\n".join(logs.output)

@@ -442,18 +442,17 @@ class Controller:
                 base += dur
             await export.join(self.ffmpeg, files, job.file)
             job.size = (await asyncio.to_thread(job.file.stat)).st_size
-            job.done, job.state = job.seconds, "done"
-            _LOGGER.debug("export %s done, %d bytes", job.id, job.size)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             _LOGGER.warning("camera %s: export failed: %s", self.dev_id, e)
             job.state = "error"
+            return
         finally:
             for f in files + [job.file.with_suffix(".txt")]:
                 await asyncio.to_thread(f.unlink, True)
-        if job.state != "done":
-            return
+        job.done, job.state = job.seconds, "done"
+        _LOGGER.debug("export %s done, %d bytes", job.id, job.size)
         await asyncio.sleep(EXPORT_TTL_S)
         if self.job is job:
             self.job = None

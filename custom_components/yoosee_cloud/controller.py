@@ -19,7 +19,7 @@ from .cloud_devices import DeviceListError, fetch_device_list, parse_device_pass
 from .const import (
     CONF_ACCOUNT, CONF_ACCOUNT_PASSWORD, CONF_DEVICE_ID, CONF_LIVE, CONF_LOGIN_REGION, CONF_P2P, CONF_RTSP_PASSWORD,
     CONF_SOURCE, DAYLIST_IOT_DAYS, DAYLIST_SEARCH_DAYS, DISCOVERY_TTL_S, DOMAIN, EXPORT_TTL_S, IDLE_CALL_S, IDLE_CLIENT_S, KEYFRAME_TIMEOUT_S, LIST_TTL_PAST_S,
-    LIST_TTL_TODAY_S, LIVE_AUDIO_WAIT_US, LIVE_GOP_MAX, LIVE_QUEUE, RTSP_FALLBACK_S, SOURCE_AUTO, SOURCE_CLOUD, SOURCE_LOCAL,
+    LIST_TTL_TODAY_S, LIVE_AUDIO_WAIT_US, LIVE_GOP_MAX, LIVE_QUEUE, RTSP_FALLBACK_S, RTSP_SNAPSHOT_TIMEOUT_S, RTSP_TRANSPORTS, SOURCE_AUTO, SOURCE_CLOUD, SOURCE_LOCAL,
     SUBENTRY_CAMERA,
 )
 from .gwell import gute, iot_playback
@@ -174,6 +174,11 @@ class Account:
         await self.gwell_idle()
 
 
+async def _empty() -> AsyncIterator[bytes]:
+    return
+    yield
+
+
 async def _resume(first: bytes, gen: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
     try:
         yield first
@@ -211,6 +216,8 @@ class Controller:
         self._rtsp_failed_at: float | None = None
         self.rtsp_lock = asyncio.Lock()
         self.rtsp_live = 0
+        self.rtsp_transport = RTSP_TRANSPORTS[0]
+        self._rtsp_snapshot: asyncio.Task | None = None
         self._live_error: str | None = None
         self.job: export.Export | None = None
 
@@ -462,25 +469,79 @@ class Controller:
             await asyncio.wait([job.task], timeout=10)
         await asyncio.to_thread(job.file.unlink, True)
 
-    async def rtsp_stream(self, url: str) -> AsyncIterator[bytes]:
-        async with self.rtsp_lock:
-            if self._rtsp_paused:
-                return
-            self.rtsp_live += 1
+    def _rtsp_transports(self) -> list[str]:
+        return sorted(RTSP_TRANSPORTS, key=lambda t: t != self.rtsp_transport)
+
+    def _rtsp_works(self, what: str, transport: str, started: float) -> None:
+        _LOGGER.debug("camera %s: %s has video over rtsp %s after %.1f s", self.dev_id, what, transport, time.monotonic() - started)
+        self.rtsp_transport = transport
+
+    def _rtsp_no_video(self, what: str, transport: str, started: float) -> None:
+        _LOGGER.debug("camera %s: %s has no video over rtsp %s after %.1f s", self.dev_id, what, transport, time.monotonic() - started)
+
+    async def _rtsp_jpeg(self, url: str) -> bytes | None:
         try:
-            async for chunk in local.rtsp_ts(self.ffmpeg, url):
-                yield chunk
+            async with asyncio.timeout(RTSP_SNAPSHOT_TIMEOUT_S):
+                for transport in self._rtsp_transports():
+                    started = time.monotonic()
+                    if image := await local.rtsp_jpeg(self.ffmpeg, url, transport):
+                        self._rtsp_works("snapshot", transport, started)
+                        return image
+                    self._rtsp_no_video("snapshot", transport, started)
+        except TimeoutError:
+            _LOGGER.debug("camera %s: snapshot over rtsp timed out", self.dev_id)
+        return None
+
+    async def rtsp_snapshot(self, url: str) -> bytes | None:
+        if self.rtsp_live:
+            return None
+        self._rtsp_snapshot = asyncio.create_task(self._rtsp_jpeg(url))
+        try:
+            return await self._rtsp_snapshot
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            return None
+        finally:
+            self._rtsp_snapshot = None
+
+    async def rtsp_stream(self, url: str) -> AsyncIterator[bytes]:
+        self.rtsp_live += 1
+        try:
+            if self._rtsp_snapshot:
+                self._rtsp_snapshot.cancel()
+            async with self.rtsp_lock:
+                if self._rtsp_paused:
+                    return
+            for transport in self._rtsp_transports():
+                started = time.monotonic()
+                _LOGGER.debug("camera %s: live view tries rtsp %s", self.dev_id, transport)
+                found = False
+                async for chunk in local.rtsp_ts(self.ffmpeg, url, transport):
+                    if not found:
+                        found = True
+                        self._rtsp_works("live view", transport, started)
+                    yield chunk
+                if found:
+                    return
+                self._rtsp_no_video("live view", transport, started)
         finally:
             self.rtsp_live -= 1
 
     async def live_source(self) -> tuple[AsyncIterator[bytes], str, str]:
+        why = "no address or password" if self.source == SOURCE_LOCAL else None
         if url := await self.rtsp_url():
             gen = self.rtsp_stream(url)
             async for first in gen:
                 return _resume(first, gen), "mpegts", "local RTSP"
-            if self.source == SOURCE_LOCAL:
-                return gen, "mpegts", "local RTSP"
-            self.rtsp_broken()
+            if self.source != SOURCE_LOCAL:
+                self.rtsp_broken()
+            why = "no video"
+        if why:
+            _LOGGER.debug("camera %s: no local live view, %s, %s", self.dev_id, why,
+                          "local only" if self.source == SOURCE_LOCAL else "using the cloud")
+        if self.source == SOURCE_LOCAL:
+            return _empty(), "mpegts", "local RTSP"
         return self.live_stream(), "flv", "cloud"
 
     async def live_stream(self) -> AsyncIterator[bytes]:

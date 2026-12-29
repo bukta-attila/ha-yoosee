@@ -4,6 +4,7 @@
   "loading": "Betöltés…",
   "live_err": "Az élőkép nem érhető el",
   "no_live": "Nincs élőkép",
+  "not_local": "A kamera nem található a helyi hálózaton. A kamera beállításainál válaszd az Automatikus élőkép-forrást.",
   "no_codec": "A böngésző nem támogatja a videóformátumot",
   "back_live": "Vissza az élőre",
   "sound": "Hang",

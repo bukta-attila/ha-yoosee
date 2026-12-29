@@ -16,7 +16,7 @@ from homeassistant.components.http.auth import async_sign_path
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 
-from .const import DOMAIN, EXPORT_MAX_S, EXPORT_URL, LIVE_URL, STREAM_URL, STREAM_URL_TTL_S
+from .const import DOMAIN, EXPORT_MAX_S, EXPORT_URL, LIVE_URL, SOURCE_LOCAL, STREAM_URL, STREAM_URL_TTL_S
 from .controller import Controller
 from .gwell import fmp4, gute
 from .gwell.client import GwellError
@@ -75,6 +75,15 @@ def ws_cameras(hass, connection, msg):
             cams.append({"entry_id": eid, "device_id": dev, "name": c.name, "live_camera": live,
                          "codec": c.keyframe_codec})
     connection.send_result(msg["id"], {"cameras": cams})
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/live_check", **_TARGET})
+@websocket_api.async_response
+async def ws_live_check(hass, connection, msg):
+    c = _ctrl(hass, msg.get("entry_id"), msg.get("device_id"))
+    missing = (c is not None and not c.live_camera and c.source == SOURCE_LOCAL
+               and await c.hub.address(c.dev_id, force=True) is None)
+    connection.send_result(msg["id"], {"error": "not_local" if missing else None})
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/days", **_TARGET})
@@ -205,7 +214,7 @@ async def ws_export_delete(hass, connection, msg):
 
 @callback
 def async_register_ws(hass: HomeAssistant) -> None:
-    for cmd in (ws_cameras, ws_days, ws_recordings, ws_clip, ws_stop, ws_export, ws_export_status, ws_export_delete,
+    for cmd in (ws_cameras, ws_live_check, ws_days, ws_recordings, ws_clip, ws_stop, ws_export, ws_export_status, ws_export_delete,
                 ws_note):
         websocket_api.async_register_command(hass, cmd)
 
